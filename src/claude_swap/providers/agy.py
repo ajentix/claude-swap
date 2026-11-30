@@ -109,13 +109,27 @@ class AgyAccounts(LocalAccounts):
 
     def switch(self, identifier: str, *, expected_identity: str | None = None,
                expected_active: str | None = None) -> str:
-        label = super().switch(identifier, expected_identity=expected_identity, expected_active=expected_active)
-        active = self.read_active()
-        if active is not None:
-            now = time.time()
-            history = [*self._history()[-49:], [now, active.identity]]
-            write_json(self.directory / PIN_NAME, {"identity": active.identity, "at": now, "history": history})
-        return label
+        # The pin goes first. hold_pin() (watch, cswap auto) reads the pin and
+        # the keyring without the store lock; written after the keyring, a
+        # check landing in between would see the old pin and this new login
+        # and switch it straight back.
+        target, _ = self._resolve(identifier)
+        path = self.directory / PIN_NAME
+        try:
+            previous = read_json(path)
+        except (OSError, ValueError):
+            previous = None
+        now = time.time()
+        history = [*self._history()[-49:], [now, target.login.identity]]
+        write_json(path, {"identity": target.login.identity, "at": now, "history": history})
+        try:
+            return super().switch(identifier, expected_identity=expected_identity, expected_active=expected_active)
+        except BaseException:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                write_json(path, previous)
+            raise
 
     def _history(self) -> list[list]:
         try:

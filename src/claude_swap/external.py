@@ -499,13 +499,17 @@ def _builtin_switch(source: Source, account: str) -> tuple[bool, str]:
     if not switchers:
         return False, f"{source.name} is view-only"
     provider = switchers[0]
+    store = SWITCHERS[provider](home())
     try:
-        label = SWITCHERS[provider](home()).switch(account)
+        before = store.read_active()
+        label = store.switch(account)
     except ProviderError as exc:
         return False, str(exc)
     except (LockError, OSError, ValueError):
         return False, "Could not access the local login store"
     invalidate_quota(provider)
+    if before is not None and next((a.login.identity for a in store.roster()[0] if a.label == label), None)             == before.identity:
+        return True, f"{provider} account {label} is already active"
     # A running agy or codex keeps the login it started with.
     return True, f"Active {provider} account {label}. Restart a running {provider} to use it"
 

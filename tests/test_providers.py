@@ -597,3 +597,39 @@ def test_agy_sessions_take_the_account_installed_before_they_started(monkeypatch
     note = agy_sessions_note(sessions)
     assert note.startswith("3 agy running: 1 on a@example.com, 1 on b@example.com, 1 from before cswap's record")
     assert agy_sessions_note([]) == ""
+
+
+class TestAgyPinOrder:
+    def test_the_pin_names_the_target_before_the_keyring_changes(self, monkeypatch, tmp_path):
+        store = agy.AgyAccounts(tmp_path / ".cswap")
+        logins = {email: store.parse(agy_document(email)) for email in ("old@example.com", "new@example.com")}
+        for email, login in logins.items():
+            common.write_json(store.directory / f"{email}.json", login.data)
+        live = {"login": logins["old@example.com"]}
+        seen = []
+
+        def write_live(login):
+            seen.append(common.read_json(store.directory / agy.PIN_NAME)["identity"])
+            live["login"] = login
+
+        monkeypatch.setattr(store, "read_active", lambda: live["login"])
+        monkeypatch.setattr(store, "write_active", write_live)
+        store.switch("new@example.com")
+        assert seen == ["new@example.com"]  # a hold_pin() in between would only push toward the choice
+        assert store.hold_pin() is None
+
+    def test_a_failed_switch_puts_the_previous_pin_back(self, monkeypatch, tmp_path):
+        store = agy.AgyAccounts(tmp_path / ".cswap")
+        logins = {email: store.parse(agy_document(email)) for email in ("old@example.com", "new@example.com")}
+        for email, login in logins.items():
+            common.write_json(store.directory / f"{email}.json", login.data)
+        monkeypatch.setattr(store, "read_active", lambda: logins["old@example.com"])
+        common.write_json(store.directory / agy.PIN_NAME, {"identity": "old@example.com", "at": 1})
+
+        def refuse(_login):
+            raise agy.ProviderError("Cannot write Antigravity to Windows Credential Manager")
+
+        monkeypatch.setattr(store, "write_active", refuse)
+        with pytest.raises(agy.ProviderError):
+            store.switch("new@example.com")
+        assert common.read_json(store.directory / agy.PIN_NAME) == {"identity": "old@example.com", "at": 1}

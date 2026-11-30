@@ -108,18 +108,30 @@ class TestBuiltin:
 
         calls = []
 
+        from types import SimpleNamespace
+
+        live = {"identity": "b"}
+
         class Store:
             def __init__(self, _root):
                 pass
 
+            def read_active(self):
+                return SimpleNamespace(identity=live["identity"])
+
+            def roster(self):
+                return [SimpleNamespace(label=f"{i}@example.com", login=SimpleNamespace(identity=i)) for i in "ab"], None
+
             def switch(self, identifier):
                 calls.append(identifier)
+                live["identity"] = identifier[0]
                 return identifier
 
         monkeypatch.setitem(quota.SWITCHERS, "codex", Store)
         monkeypatch.setattr(quota, "invalidate_quota", lambda provider, root=None: calls.append(f"invalidate {provider}"))
         assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "Active codex account a@example.com. Restart a running codex to use it")
         assert calls == ["a@example.com", "invalidate codex"]
+        assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "codex account a@example.com is already active")
         assert external.switch(external.BUILTIN[2], "kimi-coding") == (False, "plans is view-only")
 
 
