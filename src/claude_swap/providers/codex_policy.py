@@ -1,4 +1,4 @@
-"""Per-login Codex auto-switch policy, keyed by login identity."""
+"""Per-login auto-switch policy for Codex and Antigravity logins, keyed by login identity."""
 
 from __future__ import annotations
 
@@ -16,17 +16,21 @@ class Policy:
     held: bool = False
 
 
-def _path(root: Path) -> Path:
-    return root / "codex" / ".account-policy.json"
+POLICY_NAME = ".account-policy.json"
+NAMES = {"codex": "Codex", "agy": "Antigravity"}
 
 
-def decision_lock(root: Path) -> FileLock:
-    return FileLock(root / "codex" / ".auto-state.lock")
+def _path(root: Path, provider: str) -> Path:
+    return root / provider / POLICY_NAME
 
 
-def load_policies(root: Path) -> dict[str, Policy]:
+def decision_lock(root: Path, provider: str = "codex") -> FileLock:
+    return FileLock(root / provider / ".auto-state.lock")
+
+
+def load_policies(root: Path, provider: str = "codex") -> dict[str, Policy]:
     try:
-        data = read_json(_path(root)) or {}
+        data = read_json(_path(root, provider)) or {}
         policies = {}
         for identity, item in data.items():
             if not isinstance(item, dict):
@@ -37,14 +41,14 @@ def load_policies(root: Path) -> dict[str, Policy]:
             policies[identity] = Policy(priority, held)
         return policies
     except (OSError, ValueError):
-        raise ProviderError("Cannot read Codex auto-switch policies") from None
+        raise ProviderError(f"Cannot read {NAMES[provider]} auto-switch policies") from None
 
 
 def set_policy(root: Path, identity: str, *, priority: int | None = None,
-               held: bool | None = None) -> Policy:
-    path = _path(root)
-    with decision_lock(root):
-        policies = load_policies(root)
+               held: bool | None = None, provider: str = "codex") -> Policy:
+    path = _path(root, provider)
+    with decision_lock(root, provider):
+        policies = load_policies(root, provider)
         previous = policies.get(identity, Policy())
         updated = Policy(previous.priority if priority is None else priority,
                          previous.held if held is None else held)

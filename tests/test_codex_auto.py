@@ -123,3 +123,70 @@ class TestTick:
         d = codex_auto.tick(root=root, dry_run=True)
         assert d.kind == "no-switch" and d.target == "b" and switched == []
         assert d.assessments[-1].result == "selected"
+
+
+def agy_row(account, gemini, claude, *, active=False):
+    windows = tuple(QuotaWindow(f"{family} {period}", None if used is None else 100 - used)
+                    for family, used in (("Gemini", gemini), ("Claude and GPT", claude))
+                    for period in ("5h", "7d"))
+    return ProviderAccountQuota("agy", account, None, active, True, windows=windows, login_ref=account)
+
+
+class TestAgy:
+    def test_every_group_counts_by_default(self):
+        rows = [agy_row("a", 10, 100, active=True), agy_row("b", 0, 0)]
+        assert codex_auto.decide(rows).target == "b"
+
+    def test_family_limits_the_check_to_the_groups_in_use(self):
+        rows = [agy_row("a", 10, 100, active=True), agy_row("b", 0, 0)]
+        decision = codex_auto.decide(rows, families=("gemini",))
+        assert decision.kind == "no-switch" and "under its lines" in decision.reason
+        rows = [agy_row("a", 95, 0, active=True), agy_row("b", 0, 100), agy_row("c", 50, 0)]
+        assert codex_auto.decide(rows, families=("gemini",)).target == "b"
+        assert codex_auto.decide(rows).target == "c"
+
+    def test_no_active_login_names_antigravity(self):
+        assert codex_auto.decide([agy_row("b", 0, 0)]).reason == "no active Antigravity login"
+
+    def test_state_and_policy_files_are_not_saved_logins(self, tmp_path, monkeypatch):
+        from claude_swap.providers import agy
+
+        store = agy.AgyAccounts(tmp_path)
+        monkeypatch.setattr(store, "read_active", lambda: None)
+        set_policy(tmp_path, "someone", priority=2, provider="agy")
+        codex_auto.record_switch(tmp_path, provider="agy")
+        assert store.roster() == ([], None)
+        assert load_policies(tmp_path, "agy") == {"someone": Policy(priority=2)}
+        assert load_policies(tmp_path) == {}
+
+    def test_tick_switches_the_agy_login(self, tmp_path, monkeypatch):
+        from claude_swap.providers import agy, quota
+
+        rows = [agy_row("a", 95, 0, active=True), agy_row("b", 0, 0)]
+        switched, refreshes = [], []
+
+        class Store:
+            def __init__(self, _root):
+                pass
+
+            def roster(self):
+                return [SimpleNamespace(label=r.account, active=r.active, login=SimpleNamespace(identity=r.account))
+                        for r in rows], None
+
+            def switch(self, identifier, *, expected_identity, expected_active):
+                assert expected_identity == "b" and expected_active == "a"
+                switched.append(identifier)
+                return identifier
+
+        def collect(providers, *, root, refresh=False):
+            assert providers == ("agy",)
+            refreshes.append(refresh)
+            return rows if refresh else [replace(r, login_ref=None) for r in rows]  # a cache from before login_ref
+
+        monkeypatch.setattr(quota, "collect_quota", collect)
+        monkeypatch.setattr(quota, "invalidate_quota", lambda provider, root=None: None)
+        monkeypatch.setattr(agy, "AgyAccounts", Store)
+        assert codex_auto.tick(root=tmp_path, provider="agy").kind == "switch"
+        assert switched == ["b"] and refreshes == [False, True]
+        assert codex_auto.last_switch(tmp_path, "agy") > time.time() - 5
+        assert codex_auto.last_switch(tmp_path) == 0.0

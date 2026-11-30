@@ -63,10 +63,12 @@ Codex uses the direct CLI login in `~/.codex/auth.json` and saves profiles in `~
 
 When a saved Codex login is more than 8 days past its last refresh, nearly expired, or returns 401 to a usage request, cswap can refresh it after verifying its account identity. Refresh, activation, and a scoped run of the same login wait for each other. The live login remains under Codex CLI's control. For an expired saved login, sign in with `codex` and run `cswap codex add` again. The `codex auto --dry-run` command only reads usage.
 
-### Automatic Codex switching
+### Automatic Codex and Antigravity switching
 
 ```sh
 cswap codex auto                        # check every 60s, switch before a limit
+cswap agy auto                          # the same for saved Antigravity logins
+cswap agy auto --family gemini          # watch only the Gemini group (or claude: Claude and GPT)
 cswap codex auto --threshold 85         # 5-hour line
 cswap codex auto --weekly-threshold 97  # weekly line (default: the same)
 cswap codex auto --once --json          # one check for a scheduler; exit 0 switched, 1 error, 2 nothing, 3 blocked
@@ -75,7 +77,10 @@ cswap codex policy                      # list each login's priority and hold
 cswap codex policy personal --priority 5
 cswap codex policy personal --hold
 cswap codex policy personal --release
+cswap agy policy 2 --priority 5         # agy takes the same policy commands
 ```
+
+`agy auto` takes every `codex auto` option. Antigravity reports a 5-hour and a weekly window for Gemini and for Claude and GPT; by default a window in either group at its line moves the login, and `--family` narrows that to the group you use. Each quota check starts the agy CLI once per saved login, so a check is skipped, and nothing switches, while less than 3.5 GiB of RAM is available on Windows. A running agy session keeps its login. Restart it to use the new one.
 
 An account on hold is excluded from automatic selection and can still be selected manually. Higher priority wins among accounts eligible under the threshold and improvement rules. Ties use remaining quota. Defaults are priority 0 and no hold. Policy follows the login when its label or slot changes. Dry-run shows each account's status, priority, headroom, and the selected account. A five-minute cooldown follows each automatic switch.
 

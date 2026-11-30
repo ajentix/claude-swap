@@ -64,8 +64,12 @@ class AgyAccounts(LocalAccounts):
         return Login(email, email, normalized, secrets)
 
     def stash_paths(self) -> list[Path]:
+        from .codex_auto import STATE_NAME
+        from .codex_policy import POLICY_NAME
+
         legacy = Path.home() / ".nova" / "agy"
-        return [*super().stash_paths(), *sorted(legacy.glob("*.json"))]
+        saved = [path for path in super().stash_paths() if path.name.casefold() not in {STATE_NAME, POLICY_NAME}]
+        return [*saved, *sorted(legacy.glob("*.json"))]
 
     def _native(self) -> bytes | None:
         if sys.platform == "win32":
@@ -207,7 +211,8 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
 
 
 def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
-    row = ProviderAccountQuota("agy", account.label, account.number, account.active, True)
+    row = ProviderAccountQuota("agy", account.label, account.number, account.active, True,
+                               login_ref=account.login.identity)
     with USAGE_SLOTS:
         try:
             available = agy_keyring.available_ram()

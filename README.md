@@ -206,7 +206,7 @@ Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usag
 
 `cswap quota` shows remaining quota across Claude, Antigravity, Codex, Kimi Coding, z.ai and OpenCode Go. Open **All Providers Quota** with `p` in the TUI. See [provider setup and commands](docs/provider-quota.md).
 
-`cswap watch` shows Antigravity, Codex and coding-plan limits beside Claude. Use `s` to select a switchable account. Set `merge = true` on a source to combine accounts with matching emails. See [other accounts on the watch screen](docs/watch-external-sources.md).
+`cswap watch` shows Antigravity, Codex and coding-plan limits beside Claude. Use `s` to select a switchable account. `cswap agy auto` and `cswap codex auto` switch those logins before a limit, as `cswap auto` does for Claude. Set `merge = true` on a source to combine accounts with matching emails. See [other accounts on the watch screen](docs/watch-external-sources.md).
 
 ### Refresh expired tokens
 

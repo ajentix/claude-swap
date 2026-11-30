@@ -140,8 +140,9 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
     switch.add_argument("--json", action="store_true")
     run = commands.add_parser("run", help="Launch the CLI in a temporary account profile")
     run.add_argument("account")
-    if provider == "codex":
-        policy = commands.add_parser("policy", help="Show or edit Codex auto-switch policy")
+    if provider in ("codex", "agy"):
+        name = "Codex" if provider == "codex" else "Antigravity"
+        policy = commands.add_parser("policy", help=f"Show or edit {name} auto-switch policy")
         policy.add_argument("account", nargs="?")
         policy.add_argument("--priority", type=int, help="Higher values take precedence")
         hold = policy.add_mutually_exclusive_group()
@@ -155,6 +156,9 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
         auto.add_argument("--once", action="store_true", help="one check; exit 0 switched, 1 error, 2 nothing, 3 blocked")
         auto.add_argument("--dry-run", action="store_true")
         auto.add_argument("--json", action="store_true")
+        if provider == "agy":
+            auto.add_argument("--family", action="append", choices=("gemini", "claude"),
+                              help="quota group to watch: gemini or claude (Claude and GPT); default both")
     if "--" in argv:
         split = argv.index("--")
         tail, argv = argv[split + 1:], argv[:split]
@@ -169,13 +173,13 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
                 parser.error("Thresholds must be between 0 and 100 percent")
         if not math.isfinite(args.interval) or args.interval <= 0:
             parser.error("Interval must be a finite positive number")
-        return _codex_auto(args)
+        return _auto(provider, args)
     store = SWITCHERS[provider](home())
     try:
         if args.command == "policy":
             if args.account is None and (args.priority is not None or args.held is not None):
                 parser.error("Select an account when editing policy")
-            return _codex_policy(args, store)
+            return _policy(provider, args, store)
         if args.command == "list":
             _print_rows(collect_quota((provider,), refresh=args.refresh), args.json)
             return 0
@@ -204,19 +208,21 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
     return 0
 
 
-def _codex_auto(args) -> int:
+def _auto(provider: str, args) -> int:
     from dataclasses import asdict
 
     from .codex_auto import Decision, tick
 
+    families = tuple(dict.fromkeys(getattr(args, "family", None) or ())) or None
     while True:
         try:
-            decision = tick(threshold=args.threshold, weekly_threshold=args.weekly_threshold, dry_run=args.dry_run)
+            decision = tick(threshold=args.threshold, weekly_threshold=args.weekly_threshold, dry_run=args.dry_run,
+                            provider=provider, families=families)
         except (ProviderError, LockError, OSError, ValueError) as exc:
             message = str(exc) if isinstance(exc, ProviderError) else "Could not access the local login store"
             decision = Decision("error", message)
         if args.json:
-            data = {"provider": "codex", "kind": decision.kind, "reason": decision.reason,
+            data = {"provider": provider, "kind": decision.kind, "reason": decision.reason,
                     "from": decision.source, "to": decision.target}
             if args.dry_run:
                 data["accounts"] = [asdict(row) for row in decision.assessments]
@@ -234,11 +240,11 @@ def _codex_auto(args) -> int:
         time.sleep(max(60.0, args.interval))
 
 
-def _codex_policy(args, store) -> int:
+def _policy(provider: str, args, store) -> int:
     from .codex_policy import Policy, load_policies, set_policy
 
     root = store.directory.parent
-    policies = load_policies(root)
+    policies = load_policies(root, provider)
     if args.account is None:
         accounts, _ = store.roster()
     else:
@@ -246,11 +252,12 @@ def _codex_policy(args, store) -> int:
         accounts = [account]
         if args.priority is not None or args.held is not None:
             identity = account.login.identity
-            policies[identity] = set_policy(root, identity, priority=args.priority, held=args.held)
+            policies[identity] = set_policy(root, identity, priority=args.priority, held=args.held,
+                                            provider=provider)
     rows = [{"account": account.label, "number": account.number, "active": account.active,
              **vars(policies.get(account.login.identity, Policy()))} for account in accounts]
     if args.json:
-        print(json.dumps({"provider": "codex", "accounts": rows}))
+        print(json.dumps({"provider": provider, "accounts": rows}))
     for row in rows if not args.json else ():
         print(f"{row['number']}  {row['account']}  priority {row['priority']}  "
               f"{'held' if row['held'] else 'eligible'}")
