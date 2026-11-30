@@ -57,7 +57,7 @@ cswap agy run 1 -- --version
 cswap codex run personal -- --version
 ```
 
-Antigravity uses Credential Manager on Windows and Keychain on macOS. Saved logins live in `~/.cswap/agy/`. Accounts under `~/.nova/agy/` are also discovered. Antigravity quota checks use isolated temporary homes and run at most two at a time. On Windows a check is skipped below 3.5 GiB of available RAM.
+Antigravity uses Credential Manager on Windows and Keychain on macOS. Saved logins live in `~/.cswap/agy/`. Accounts under `~/.nova/agy/` are also discovered. Antigravity quota checks use isolated temporary homes and run at most two at a time. On Windows a check is skipped below 1 GiB of available RAM.
 
 Codex uses the direct CLI login in `~/.codex/auth.json` and saves profiles in `~/.cswap/codex/`. Use file-based Codex authentication for this workflow. ChatGPT OAuth logins have subscription quota. API-key logins can be saved and switched and show quota as unavailable.
 
@@ -80,7 +80,7 @@ cswap codex policy personal --release
 cswap agy policy 2 --priority 5         # agy takes the same policy commands
 ```
 
-`agy auto` takes every `codex auto` option. Antigravity reports a 5-hour and a weekly window for Gemini and for Claude and GPT; by default a window in either group at its line moves the login, and `--family` narrows that to the group you use. Each quota check starts the agy CLI once per saved login, so a check is skipped, and nothing switches, while less than 3.5 GiB of RAM is available on Windows. A running agy session keeps its login. Restart it to use the new one.
+`agy auto` takes every `codex auto` option. Antigravity reports a 5-hour and a weekly window for Gemini and for Claude and GPT; by default a window in either group at its line moves the login, and `--family` narrows that to the group you use. Each quota check starts the agy CLI once per saved login, so a check is skipped, and nothing switches, while less than 1 GiB of RAM is available on Windows. A running agy session keeps its login. Restart it to use the new one.
 
 An account on hold is excluded from automatic selection and can still be selected manually. Higher priority wins among accounts eligible under the threshold and improvement rules. Ties use remaining quota. Defaults are priority 0 and no hold. Policy follows the login when its label or slot changes. Dry-run shows each account's status, priority, headroom, and the selected account. A five-minute cooldown follows each automatic switch.
 

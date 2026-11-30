@@ -22,7 +22,7 @@ from .common import (
 )
 
 USAGE_TIMEOUT = 35
-MIN_RAM = int(3.5 * 1024 ** 3)
+MIN_RAM = 1024 ** 3  # one agy /usage run peaks near 200 MiB; two run at a time
 USAGE_SLOTS = threading.BoundedSemaphore(2)
 MAX_OUTPUT = 1024 * 1024
 
@@ -217,7 +217,7 @@ def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
         try:
             available = agy_keyring.available_ram()
             if available is not None and available < MIN_RAM:
-                return replace(row, status="skipped", error="Antigravity requires 3.5 GiB of available RAM")
+                return replace(row, status="skipped", error="Antigravity requires 1 GiB of available RAM")
             executable = shutil.which("agy")
             if not executable:
                 raise ProviderError("agy CLI is not installed")
