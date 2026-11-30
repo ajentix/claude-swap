@@ -11,7 +11,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from . import agy_keyring
@@ -29,6 +32,11 @@ MAX_OUTPUT = 1024 * 1024
 # login back to the keyring each time it refreshes its token (hourly), which
 # would undo a switch while it runs; hold_pin() puts the chosen one back.
 PIN_NAME = ".active-pin.json"
+# The quota agy's own /usage reads. The server lists the Gemini group only for a
+# User-Agent shaped like agy's ("antigravity/cli/<version> (...)").
+CLOUD_CODE = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+HTTP_USER_AGENT = "antigravity/cli/1.5.20 (cswap; os_type={os}; auth_method=consumer)"
+HTTP_TIMEOUT = 20
 
 
 class AgyAccounts(LocalAccounts):
@@ -104,8 +112,36 @@ class AgyAccounts(LocalAccounts):
         label = super().switch(identifier, expected_identity=expected_identity, expected_active=expected_active)
         active = self.read_active()
         if active is not None:
-            write_json(self.directory / PIN_NAME, {"identity": active.identity, "at": time.time()})
+            now = time.time()
+            history = [*self._history()[-49:], [now, active.identity]]
+            write_json(self.directory / PIN_NAME, {"identity": active.identity, "at": now, "history": history})
         return label
+
+    def _history(self) -> list[list]:
+        try:
+            pin = read_json(self.directory / PIN_NAME)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(pin, dict):
+            return []
+        history = pin.get("history") or [[pin.get("at"), pin.get("identity")]]  # a pin written before the history
+        return [item for item in history if isinstance(item, list) and len(item) == 2
+                and isinstance(item[0], (int, float)) and isinstance(item[1], str)]
+
+    def sessions(self) -> list[tuple[str | None, float]]:
+        """(account label or None, start time) of each running agy.
+
+        An agy holds the login that was active when it started, so its account
+        is the one cswap installed last before then; None when it started before
+        cswap's record.
+        """
+        history = sorted(self._history())
+        labels = {account.login.identity: account.label for account in self.roster()[0]}
+        found = []
+        for _pid, started in agy_keyring.agy_processes():
+            owner = next((identity for at, identity in reversed(history) if at <= started), None)
+            found.append((labels.get(owner, owner) if owner else None, started))
+        return sorted(found, key=lambda item: item[1])
 
     def hold_pin(self) -> str | None:
         """Put the pinned login back when a running agy wrote another saved one.
@@ -250,9 +286,59 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
     return data
 
 
+def _post(method: str, body: dict, access: str) -> dict:
+    request = urllib.request.Request(
+        f"{CLOUD_CODE}:{method}", data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": f"Bearer {access}", "Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": HTTP_USER_AGENT.format(os="windows" if sys.platform == "win32" else sys.platform)})
+    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+        data = json.loads(response.read(MAX_OUTPUT))
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def _http_usage(login: Login) -> dict | None:
+    """agy's quota summary over HTTP with the saved access token.
+
+    None when the token is missing, about to expire or refused, so the caller
+    asks the agy CLI instead, which also renews the token.
+    """
+    token = object_dict(login.data.get("token"))
+    access, expiry = token.get("access_token"), timestamp(token.get("expiry"))
+    if not isinstance(access, str) or not access or not expiry:
+        return None
+    try:
+        if datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp() < time.time() + 60:
+            return None
+        project = "default-cli-project"
+        assist = _post("loadCodeAssist", {"cloudaicompanionProject": project, "metadata": {
+            "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI",
+            "duetProject": project}}, access)
+        project = assist.get("cloudaicompanionProject") or project
+        summary = _post("retrieveUserQuotaSummary", {"project": project}, access)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return None
+        raise ProviderError(f"Antigravity quota request failed (HTTP {exc.code})") from None
+    except (OSError, ValueError):
+        raise ProviderError("Antigravity quota request failed") from None
+    return {"status": "SUCCESS", "command": {"name": "usage", "data": summary}}
+
+
 def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
     row = ProviderAccountQuota("agy", account.label, account.number, account.active, True,
                                login_ref=account.login.identity)
+    try:
+        result = _http_usage(account.login)
+    except ProviderError as exc:
+        return replace(row, status="error", error=str(exc))
+    if result is not None:
+        try:
+            return replace(row, windows=parse_agy(result))
+        except ProviderError:
+            pass  # an answer cswap cannot read: ask the agy CLI
     with USAGE_SLOTS:
         try:
             available = agy_keyring.available_ram()

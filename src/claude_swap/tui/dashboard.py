@@ -351,6 +351,20 @@ CLAUDE_HEADER = ("header", "claude")
 NEAR_LIMIT_PCT = 90.0
 
 
+def agy_sessions_note(sessions: list[tuple[str | None, float]]) -> str:
+    """'6 agy running: 1 on b@x, 5 from before cswap's record (oldest Nov 28 22:12)'."""
+    if not sessions:
+        return ""
+    counts: dict[str | None, int] = {}
+    for label, _started in sessions:
+        counts[label] = counts.get(label, 0) + 1
+    parts = [f"{n} on {label}" for label, n in counts.items() if label]
+    if None in counts:
+        oldest = min(started for label, started in sessions if label is None)
+        parts.append(f"{counts[None]} from before cswap's record (oldest {time.strftime('%b %d %H:%M', time.localtime(oldest))})")
+    return f"{len(sessions)} agy running: " + ", ".join(parts)
+
+
 def near_limit(windows: list[tuple[str, float | None]]) -> str:
     """'Claude 5h 100%, Gemini 7d 99%' for the windows at or past NEAR_LIMIT_PCT."""
     return ", ".join(f"{name} {pct:.0f}%" for name, pct in windows
@@ -392,6 +406,7 @@ class WatchScreen(AccountListScreen):
         self._external: dict[str, list[external.ExternalAccount]] = {}
         self._fetching: set[str] = set()
         self._list_lock = asyncio.Lock()
+        self._agy_note = ""
 
     def on_mount(self) -> None:
         self.watch(self.app, "refresh_status", self._on_refresh_status)
@@ -454,12 +469,21 @@ class WatchScreen(AccountListScreen):
         from claude_swap.providers.agy import AgyAccounts
         from claude_swap.providers.common import home
 
+        store = AgyAccounts(home())
         try:
-            message = AgyAccounts(home()).hold_pin()
+            message = store.hold_pin()
+            note = agy_sessions_note(store.sessions())
         except (OSError, LockError, ValueError):
             return
         if message:
             self.app.call_from_thread(self._agy_pin_restored, message)
+        self.app.call_from_thread(self._set_agy_note, note)
+
+    def _set_agy_note(self, note: str) -> None:
+        self._agy_note = note
+        for header in self.query_one("#accounts", ListView).query(ExternalHeader):
+            if header.key == ("header", "agy"):
+                header.set_note(note)
 
     def _agy_pin_restored(self, message: str) -> None:
         self.app.notify(message, title="agy switch kept", severity="warning", timeout=15)
@@ -575,6 +599,8 @@ class WatchScreen(AccountListScreen):
             for row in rows:
                 if isinstance(row, ExternalItem):
                     row.set_grid(label_w)
+                elif isinstance(row, ExternalHeader) and row.key == ("header", "agy"):
+                    row.set_note(self._agy_note)
             self._restore_selection(listview, selected)
 
     async def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:

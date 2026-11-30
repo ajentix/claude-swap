@@ -865,6 +865,14 @@ class ExternalHeader(ExternalRow):
     def __init__(self, name: str, title: str) -> None:
         super().__init__(Static(Text(title, style="bold")), disabled=True, classes="ext-header")
         self.key = ("header", name)
+        self.title = title
+
+    def set_note(self, note: str) -> None:
+        """Muted text after the title ("Antigravity · 6 agy running ...")."""
+        text = Text(self.title, style="bold")
+        if note:
+            text.append(f" · {note}", style="dim")
+        self.query_one(Static).update(text)
 
 
 class ExternalItem(ExternalRow):

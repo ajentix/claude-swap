@@ -539,3 +539,61 @@ class TestAgyPin:
         assert store.hold_pin() is None
         assert live["login"].label == "third@example.com"
         assert not (store.directory / agy.PIN_NAME).exists()
+
+
+def test_agy_quota_reads_http_while_the_token_is_valid(monkeypatch, tmp_path):
+    store = agy.AgyAccounts(tmp_path)
+    document = agy_document("first@example.com")
+    document["token"]["expiry"] = "2099-01-01T00:00:00Z"
+    login = store.parse(document)
+    account = SimpleNamespace(label="first@example.com", number="1", active=True, login=login)
+    calls = []
+
+    def post(method, body, access):
+        calls.append((method, body.get("project"), access))
+        if method == "loadCodeAssist":
+            return {"cloudaicompanionProject": "aicode-consumers"}
+        return {"groups": [{"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.25, "resetTime": "2099-01-01T05:00:00Z"},
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.5}]}]}
+
+    monkeypatch.setattr(agy, "_post", post)
+    monkeypatch.setattr(agy.shutil, "which", lambda _name: pytest.fail("the agy CLI must not start"))
+    row = agy.agy_quota(store, account)
+    assert row.status == "ok" and [(w.name, w.remaining_pct) for w in row.windows] == [("Gemini 5h", 25.0), ("Gemini 7d", 50.0)]
+    assert calls[1] == ("retrieveUserQuotaSummary", "aicode-consumers", "test-access")
+
+
+def test_agy_quota_asks_the_cli_when_http_refuses_the_token(monkeypatch, tmp_path):
+    import urllib.error
+
+    store = agy.AgyAccounts(tmp_path)
+    document = agy_document("first@example.com")
+    document["token"]["expiry"] = "2099-01-01T00:00:00Z"
+    account = SimpleNamespace(label="first@example.com", number="1", active=True, login=store.parse(document))
+
+    def refuse(method, body, access):
+        raise urllib.error.HTTPError("u", 401, "no", {}, None)
+
+    monkeypatch.setattr(agy, "_post", refuse)
+    monkeypatch.setattr(agy.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(agy.agy_keyring, "available_ram", lambda: None)
+    row = agy.agy_quota(store, account)
+    assert row.status == "error" and row.error == "agy CLI is not installed"  # it went on to the CLI
+
+
+def test_agy_sessions_take_the_account_installed_before_they_started(monkeypatch, tmp_path):
+    from claude_swap.tui.dashboard import agy_sessions_note
+
+    store = agy.AgyAccounts(tmp_path)
+    for email in ("a@example.com", "b@example.com"):
+        common.write_json(store.directory / f"{email}.json", store.parse(agy_document(email)).data)
+    monkeypatch.setattr(store, "read_active", lambda: None)
+    common.write_json(store.directory / agy.PIN_NAME, {"identity": "b@example.com", "at": 300,
+                                                         "history": [[100, "a@example.com"], [300, "b@example.com"]]})
+    monkeypatch.setattr(agy.agy_keyring, "agy_processes", lambda: [(1, 400), (2, 50), (3, 200)])
+    sessions = store.sessions()
+    assert sessions == [(None, 50), ("a@example.com", 200), ("b@example.com", 400)]
+    note = agy_sessions_note(sessions)
+    assert note.startswith("3 agy running: 1 on a@example.com, 1 on b@example.com, 1 from before cswap's record")
+    assert agy_sessions_note([]) == ""

@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes as ct
+import subprocess
 import sys
+import time
 
 from claude_swap import macos_keychain
 
@@ -47,6 +49,58 @@ def available_ram() -> int | None:
     call.argtypes = (ct.POINTER(MemoryStatus),)
     call.restype = ct.c_int
     return status.available_physical if call(ct.byref(status)) else None
+
+
+class _ProcessEntry(ct.Structure):
+    _fields_ = [("size", ct.c_uint32), ("usage", ct.c_uint32), ("pid", ct.c_uint32), ("heap", ct.c_size_t),
+                ("module", ct.c_uint32), ("threads", ct.c_uint32), ("parent", ct.c_uint32),
+                ("priority", ct.c_long), ("flags", ct.c_uint32), ("exe", ct.c_wchar * 260)]
+
+
+def agy_processes() -> list[tuple[int, float]]:
+    """(pid, start time in epoch seconds) of each running agy CLI."""
+    if sys.platform != "win32":
+        try:
+            out = subprocess.run(["ps", "-axo", "pid=,lstart=,comm="], capture_output=True, text=True,
+                                 timeout=5, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        found = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 7 and parts[-1].rsplit("/", 1)[-1] == "agy":
+                try:
+                    found.append((int(parts[0]), time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))))
+                except ValueError:
+                    continue
+        return found
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = ct.c_void_p
+    kernel.CreateToolhelp32Snapshot.argtypes = (ct.c_uint32, ct.c_uint32)
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = (ct.c_void_p, ct.POINTER(_ProcessEntry))
+    kernel.OpenProcess.restype = ct.c_void_p
+    kernel.OpenProcess.argtypes = (ct.c_uint32, ct.c_int, ct.c_uint32)
+    kernel.GetProcessTimes.argtypes = (ct.c_void_p, *(ct.POINTER(ct.c_uint64),) * 4)
+    kernel.CloseHandle.argtypes = (ct.c_void_p,)
+    snapshot = kernel.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == ct.c_void_p(-1).value:
+        return []
+    found = []
+    try:
+        entry = _ProcessEntry(size=ct.sizeof(_ProcessEntry))
+        more = kernel.Process32FirstW(snapshot, ct.byref(entry))
+        while more:
+            if entry.exe.casefold() == "agy.exe":
+                handle = kernel.OpenProcess(0x1000, 0, entry.pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if handle:
+                    created, ignored = ct.c_uint64(), ct.c_uint64()
+                    if kernel.GetProcessTimes(handle, ct.byref(created), *(ct.byref(ignored),) * 3):
+                        found.append((entry.pid, created.value / 1e7 - 11644473600))
+                    kernel.CloseHandle(handle)
+            more = kernel.Process32NextW(snapshot, ct.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    return found
 
 
 def _windows_api():
