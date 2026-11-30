@@ -1,6 +1,6 @@
 # Other accounts on the watch screen
 
-`cswap watch` shows your other AI subscriptions beside your Claude accounts, a section per product, drawn the same way: each account's header names the product (`● Codex active · Codex Plus`), then one bar per rate-limit window with the same columns, the same `resets 2h 13m · 20:39` countdown and `(ahead of pace)` marker. `s` and Enter switch any of them.
+`cswap watch` shows your other AI subscriptions beside your Claude accounts, a section per product, drawn the same way: each account's header names the product (`● Codex active · Codex Plus`), then one bar per rate-limit window with the same columns, the same `resets 2h 13m · 20:39` countdown and `(ahead of pace)` marker. `s` and Enter switch any of them. While choosing, Tab and Shift+Tab jump to the next or previous product, and the title names the highlighted account's windows at 90% or more, the line `cswap auto` switches at.
 
 Each account shows when the displayed usage was last read in KST. If a later lookup fails, Watch keeps the last reading where available and shows the reason beside its timestamp.
 

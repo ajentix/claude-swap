@@ -164,7 +164,7 @@ class TestAgy:
         from claude_swap.providers import agy, quota
 
         rows = [agy_row("a", 95, 0, active=True), agy_row("b", 0, 0)]
-        switched, refreshes = [], []
+        switched, refreshes, held = [], [], []
 
         class Store:
             def __init__(self, _root):
@@ -179,6 +179,9 @@ class TestAgy:
                 switched.append(identifier)
                 return identifier
 
+            def hold_pin(self):
+                held.append(True)
+
         def collect(providers, *, root, refresh=False):
             assert providers == ("agy",)
             refreshes.append(refresh)
@@ -188,6 +191,6 @@ class TestAgy:
         monkeypatch.setattr(quota, "invalidate_quota", lambda provider, root=None: None)
         monkeypatch.setattr(agy, "AgyAccounts", Store)
         assert codex_auto.tick(root=tmp_path, provider="agy").kind == "switch"
-        assert switched == ["b"] and refreshes == [False, True]
+        assert switched == ["b"] and refreshes == [False, True] and held == [True]
         assert codex_auto.last_switch(tmp_path, "agy") > time.time() - 5
         assert codex_auto.last_switch(tmp_path) == 0.0

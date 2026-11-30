@@ -18,6 +18,7 @@ No global command palette: actions live where their context is.
 from __future__ import annotations
 
 import asyncio
+import time
 from functools import partial
 from typing import TYPE_CHECKING, Callable
 
@@ -31,8 +32,8 @@ from claude_swap.exceptions import LockError
 from claude_swap.models import AccountsSnapshot
 from claude_swap.tui.modals import ChoiceModal
 from claude_swap.tui.widgets import (
-    AccountItem, AccountsPanel, ExternalHeader, ExternalItem, ExternalRow, MenuItem,
-    ext_label_width,
+    AccountCard, AccountItem, AccountsPanel, ExternalHeader, ExternalItem, ExternalRow, MenuItem,
+    ext_label_width, usage_rows,
 )
 
 if TYPE_CHECKING:
@@ -345,23 +346,37 @@ class SwitchScreen(AccountListScreen):
 
 
 CLAUDE_HEADER = ("header", "claude")
+# The line `cswap auto` and `cswap agy auto` switch at by default; a window used
+# this far is named in the selection title while its account is highlighted.
+NEAR_LIMIT_PCT = 90.0
+
+
+def near_limit(windows: list[tuple[str, float | None]]) -> str:
+    """'Claude 5h 100%, Gemini 7d 99%' for the windows at or past NEAR_LIMIT_PCT."""
+    return ", ".join(f"{name} {pct:.0f}%" for name, pct in windows
+                     if pct is not None and pct >= NEAR_LIMIT_PCT)
 
 
 class WatchScreen(AccountListScreen):
     """Live monitor of every account, full detail, hands-off by default.
 
     ``s`` arms selection (cursor appears on the active account); Enter then
-    switches and stays here — you keep watching on the new account. Esc
-    disarms selection first, then leaves the screen.
+    switches and stays here — you keep watching on the new account. Tab and
+    Shift+Tab move to the next or previous product (Claude Code, Antigravity,
+    Codex, ...), and the title names the highlighted account's windows near
+    their limit. Esc disarms selection first, then leaves the screen.
     """
 
     show_usage_status = True
     _WATCH_TITLE = "watching all accounts"
     _SELECT_TITLE = "switch to which account? · enter confirm · esc cancel"
+    _SELECT_TITLE_PRODUCTS = "switch to which account? · tab next product · enter confirm · esc cancel"
 
     BINDINGS = [
         Binding("s", "toggle_select", "Switch"),
         Binding("enter", "select_highlighted", "Confirm", priority=True),
+        Binding("tab", "next_product", "Next product", show=False, priority=True),
+        Binding("shift+tab", "previous_product", "Previous product", show=False, priority=True),
         Binding("f", "refresh_all", "Refresh", show=False),
         Binding("escape,q", "back", "Back"),
         Binding("down,j", "nav_down", show=False),
@@ -390,6 +405,8 @@ class WatchScreen(AccountListScreen):
             self.call_later(self._sync_external)
             self._external_tick()
             self.set_interval(5.0, self._external_tick)
+            if "agy" in self._sources:
+                self.set_interval(5.0, self._hold_agy_pin)
 
     # -- Claude reset credits (claude_resets) --------------------------------------
 
@@ -428,6 +445,25 @@ class WatchScreen(AccountListScreen):
             self._fetching.add(name)
             self.run_worker(partial(self._fetch_external, source, force), thread=True,
                             group=f"external-{name}", exit_on_error=False)
+
+    def _hold_agy_pin(self) -> None:
+        self.run_worker(self._hold_agy_pin_blocking, thread=True, group="agy-pin",
+                        exclusive=True, exit_on_error=False)
+
+    def _hold_agy_pin_blocking(self) -> None:
+        from claude_swap.providers.agy import AgyAccounts
+        from claude_swap.providers.common import home
+
+        try:
+            message = AgyAccounts(home()).hold_pin()
+        except (OSError, LockError, ValueError):
+            return
+        if message:
+            self.app.call_from_thread(self._agy_pin_restored, message)
+
+    def _agy_pin_restored(self, message: str) -> None:
+        self.app.notify(message, title="agy switch kept", severity="warning", timeout=15)
+        self._external_tick(force=True)
 
     def _fetch_external(self, source: external.Source, force: bool) -> None:
         # Serves the shared store while it is fresh (another screen may have just
@@ -592,7 +628,7 @@ class WatchScreen(AccountListScreen):
 
     def _title_text(self) -> str:
         if self._selecting:
-            return self._SELECT_TITLE
+            return self._select_title()
         status = self.app.refresh_status
         return f"{self._WATCH_TITLE} · {status}" if status else self._WATCH_TITLE
 
@@ -600,8 +636,51 @@ class WatchScreen(AccountListScreen):
         if not self._selecting:
             self.query_one("#list-title", Static).update(self._title_text())
 
+    def _select_title(self) -> str:
+        listview = self.query_one("#accounts", ListView)
+        products = any(isinstance(item, ExternalHeader) for item in listview.children)
+        title = self._SELECT_TITLE_PRODUCTS if products else self._SELECT_TITLE
+        item = listview.highlighted_child
+        if isinstance(item, AccountItem):
+            card = item.query_one(AccountCard)
+            usage = card._acc.usage
+            prefix = "Claude " if products else ""
+            note = near_limit([(prefix + label, pct) for label, pct, *_ in
+                               usage_rows(usage.last_good, time.time(), usage.fetched_at)])
+            name = item.email
+        elif isinstance(item, ExternalItem):
+            note = near_limit([(w.name, w.used_pct) for w in item.acc.windows])
+            name = item.acc.account
+        else:
+            note = ""
+        return f"{title} · {name}: {note}" if note else title
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if self._selecting:
+            self.query_one("#list-title", Static).update(self._select_title())
+
+    def _move_to_product(self, step: int) -> None:
+        """Highlight the first account of the next (+1) or previous (-1) product."""
+        listview = self.query_one("#accounts", ListView)
+        children = list(listview.children)
+        starts = [i + 1 for i, item in enumerate(children[:-1])  # each product's first account
+                  if isinstance(item, ExternalHeader) and isinstance(children[i + 1], (AccountItem, ExternalItem))]
+        if not starts:
+            return
+        current = listview.index or 0
+        if step > 0:
+            listview.index = next((s for s in starts if s > current), starts[0])
+        else:
+            listview.index = max((s for s in starts if s < current), default=starts[-1])
+
+    def action_next_product(self) -> None:
+        self._move_to_product(1)
+
+    def action_previous_product(self) -> None:
+        self._move_to_product(-1)
+
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action == "select_highlighted" and not self._selecting:
+        if action in ("select_highlighted", "next_product", "previous_product") and not self._selecting:
             return False  # hidden and inert until selection is armed
         return True
 
@@ -621,7 +700,7 @@ class WatchScreen(AccountListScreen):
             if snap is not None and snap.accounts:
                 listview.index = self._active_index(snap)
             listview.focus()
-            title.update(self._SELECT_TITLE)
+            title.update(self._select_title())
         else:
             listview.index = None
             self.set_focus(None)

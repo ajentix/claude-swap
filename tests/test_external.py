@@ -118,7 +118,7 @@ class TestBuiltin:
 
         monkeypatch.setitem(quota.SWITCHERS, "codex", Store)
         monkeypatch.setattr(quota, "invalidate_quota", lambda provider, root=None: calls.append(f"invalidate {provider}"))
-        assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "Active codex account a@example.com")
+        assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "Active codex account a@example.com. Restart a running codex to use it")
         assert calls == ["a@example.com", "invalidate codex"]
         assert external.switch(external.BUILTIN[2], "kimi-coding") == (False, "plans is view-only")
 

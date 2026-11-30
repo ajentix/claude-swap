@@ -25,6 +25,10 @@ USAGE_TIMEOUT = 35
 MIN_RAM = 1024 ** 3  # one agy /usage run peaks near 200 MiB; two run at a time
 USAGE_SLOTS = threading.BoundedSemaphore(2)
 MAX_OUTPUT = 1024 * 1024
+# The login cswap last installed. An agy started on another login writes that
+# login back to the keyring each time it refreshes its token (hourly), which
+# would undo a switch while it runs; hold_pin() puts the chosen one back.
+PIN_NAME = ".active-pin.json"
 
 
 class AgyAccounts(LocalAccounts):
@@ -68,7 +72,8 @@ class AgyAccounts(LocalAccounts):
         from .codex_policy import POLICY_NAME
 
         legacy = Path.home() / ".nova" / "agy"
-        saved = [path for path in super().stash_paths() if path.name.casefold() not in {STATE_NAME, POLICY_NAME}]
+        saved = [path for path in super().stash_paths()
+                 if path.name.casefold() not in {STATE_NAME, POLICY_NAME, PIN_NAME}]
         return [*saved, *sorted(legacy.glob("*.json"))]
 
     def _native(self) -> bytes | None:
@@ -93,6 +98,41 @@ class AgyAccounts(LocalAccounts):
             agy_keyring.mac_write(raw)
         else:
             write_json(Path.home() / self.relative_auth, login.data)
+
+    def switch(self, identifier: str, *, expected_identity: str | None = None,
+               expected_active: str | None = None) -> str:
+        label = super().switch(identifier, expected_identity=expected_identity, expected_active=expected_active)
+        active = self.read_active()
+        if active is not None:
+            write_json(self.directory / PIN_NAME, {"identity": active.identity, "at": time.time()})
+        return label
+
+    def hold_pin(self) -> str | None:
+        """Put the pinned login back when a running agy wrote another saved one.
+
+        Returns what happened, or None when nothing did. A login that is not
+        saved (a new sign-in) releases the pin instead: that change was meant.
+        """
+        path = self.directory / PIN_NAME
+        try:
+            pin = read_json(path)
+            active = self.read_active()
+        except (ProviderError, OSError, ValueError):
+            return None
+        identity = pin.get("identity") if isinstance(pin, dict) else None
+        if not isinstance(identity, str) or active is None or active.identity == identity:
+            return None
+        accounts, _ = self.roster()
+        target = next((a for a in accounts if a.login.identity == identity and a.path is not None), None)
+        if target is None or not any(a.path is not None and a.login.identity == active.identity for a in accounts):
+            path.unlink(missing_ok=True)
+            return None
+        try:
+            label = self.switch(target.label, expected_identity=identity, expected_active=active.identity)
+        except ProviderError:
+            return None  # another writer moved it meanwhile; the next check looks again
+        return (f"A running agy wrote {active.label} back to the keyring; restored {label}. "
+                "Restart agy sessions started before the switch")
 
     def environment(self, profile: Path) -> dict[str, str]:
         env = child_environment()

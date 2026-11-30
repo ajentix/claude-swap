@@ -505,3 +505,37 @@ def test_zai_plan_is_the_subscription_product_name(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "get_usage", get)
     job, = api.coding_plan_jobs(tmp_path, "zai-glm")
     assert job().plan == "GLM Coding Pro"
+
+
+class TestAgyPin:
+    def _store(self, monkeypatch, tmp_path, *emails):
+        store = agy.AgyAccounts(tmp_path / ".cswap")
+        logins = {email: store.parse(agy_document(email)) for email in emails}
+        for email, login in logins.items():
+            common.write_json(store.directory / f"{email}.json", login.data)
+        live = {"login": logins[emails[0]]}
+        monkeypatch.setattr(store, "read_active", lambda: live["login"])
+        monkeypatch.setattr(store, "write_active", lambda login: live.update(login=login))
+        return store, logins, live
+
+    def test_switch_pins_and_a_written_back_login_is_replaced(self, monkeypatch, tmp_path):
+        store, logins, live = self._store(monkeypatch, tmp_path, "old@example.com", "new@example.com")
+        store.switch("new@example.com")
+        assert store.hold_pin() is None
+        refreshed = store.parse({**agy_document("old@example.com"),
+                                 "token": {"access_token": "refreshed", "refresh_token": "test-refresh"}})
+        live["login"] = refreshed  # an agy started on the old login refreshed its token
+        message = store.hold_pin()
+        assert "wrote old@example.com back" in message and "restored new@example.com" in message
+        assert live["login"].identity == logins["new@example.com"].identity
+        saved = common.read_json(store.directory / "old@example.com.json")
+        assert saved["token"]["access_token"] == "refreshed"  # the fresh token is kept
+        assert [a.label for a in store.roster()[0]] == ["new@example.com", "old@example.com"]
+
+    def test_a_new_sign_in_releases_the_pin(self, monkeypatch, tmp_path):
+        store, logins, live = self._store(monkeypatch, tmp_path, "old@example.com", "new@example.com")
+        store.switch("new@example.com")
+        live["login"] = store.parse(agy_document("third@example.com"))
+        assert store.hold_pin() is None
+        assert live["login"].label == "third@example.com"
+        assert not (store.directory / agy.PIN_NAME).exists()

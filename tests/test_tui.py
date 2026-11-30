@@ -1537,6 +1537,70 @@ class TestWatchScreen:
             await app.screen._external_loaded("codex", [])
             assert view.index is None
 
+    async def test_tab_moves_between_products_and_title_names_full_windows(self, tmp_path, monkeypatch):
+        from textual.widgets import ListView, Static
+
+        from claude_swap import external
+        from claude_swap.tui.widgets import AccountItem, ExternalItem
+
+        full = external.ExternalAccount("agy", "full@example.com", switchable=True, windows=(
+            external.ExternalWindow("Claude 5h", 100.0), external.ExternalWindow("Gemini 7d", 99.0),
+            external.ExternalWindow("Gemini 5h", 4.0)))
+        room = external.ExternalAccount("agy", "room@example.com", active=True, switchable=True,
+                                        windows=(external.ExternalWindow("Gemini 7d", 10.0),))
+        codex = external.ExternalAccount("codex", "personal", switchable=True)
+        rows = {"agy": [full, room], "codex": [codex]}
+        monkeypatch.setattr(external, "stored", lambda src: rows.get(src.name, []))
+        monkeypatch.setattr(external, "fetch", lambda src, **_: external.stored(src))
+        app = make_app(self._fake(tmp_path))
+        async with app.run_test(size=(120, 60)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await settle(pilot)
+            await pilot.press("s")
+            await pilot.pause()
+            view = app.screen.query_one("#accounts", ListView)
+            title = app.screen.query_one("#list-title", Static)
+            assert isinstance(view.highlighted_child, AccountItem)
+            assert "tab next product" in str(title.render())
+            await pilot.press("tab")
+            await pilot.pause()
+            assert view.highlighted_child.key == ("agy", "full@example.com")
+            assert str(title.render()).endswith("full@example.com: Claude 5h 100%, Gemini 7d 99%")
+            await pilot.press("down")
+            await pilot.pause()
+            assert view.highlighted_child.key == ("agy", "room@example.com")
+            assert "room@example.com" not in str(title.render())
+            await pilot.press("tab")
+            await pilot.pause()
+            assert view.highlighted_child.key == ("codex", "personal")
+            await pilot.press("tab")  # wraps to Claude Code
+            await pilot.pause()
+            assert isinstance(view.highlighted_child, AccountItem)
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            assert view.highlighted_child.key == ("codex", "personal")
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            assert isinstance(view.highlighted_child, ExternalItem) and view.highlighted_child.acc is full
+
+    async def test_tab_is_inert_while_just_watching(self, tmp_path, monkeypatch):
+        from textual.widgets import ListView
+
+        from claude_swap import external
+
+        codex = external.ExternalAccount("codex", "personal", switchable=True)
+        monkeypatch.setattr(external, "stored", lambda src: [codex] if src.name == "codex" else [])
+        monkeypatch.setattr(external, "fetch", lambda src, **_: external.stored(src))
+        app = make_app(self._fake(tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await settle(pilot)
+            await pilot.press("tab")
+            await pilot.pause()
+            assert app.screen.query_one("#accounts", ListView).index is None
+
     async def test_escape_disarms_then_leaves(self, tmp_path):
         fake = self._fake(tmp_path)
         app = make_app(fake)

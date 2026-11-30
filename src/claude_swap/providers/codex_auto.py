@@ -205,6 +205,8 @@ def tick(*, threshold: float = 90, weekly_threshold: float | None = None, dry_ru
 
     root = home() if root is None else root
     store = (codex.CodexAccounts if provider == "codex" else agy.AgyAccounts)(root)
+    if provider == "agy":
+        store.hold_pin()
     roster, error = store.roster()
     accounts = {(account.label, account.login.identity, account.active) for account in roster}
     if provider == "codex":

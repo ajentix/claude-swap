@@ -506,7 +506,8 @@ def _builtin_switch(source: Source, account: str) -> tuple[bool, str]:
     except (LockError, OSError, ValueError):
         return False, "Could not access the local login store"
     invalidate_quota(provider)
-    return True, f"Active {provider} account {label}"
+    # A running agy or codex keeps the login it started with.
+    return True, f"Active {provider} account {label}. Restart a running {provider} to use it"
 
 
 # -- plan names set by hand -------------------------------------------------------------
