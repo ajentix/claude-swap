@@ -108,9 +108,9 @@ def left(row: ProviderAccountQuota, families: tuple[str, ...] | None = None) -> 
 
 def decide(rows: list[ProviderAccountQuota], threshold: float = 90, weekly_threshold: float | None = None,
            *, margin: float = MARGIN_PCT, policies: dict[str, Policy] | None = None,
-           families: tuple[str, ...] | None = None) -> Decision:
+           families: tuple[str, ...] | None = None, provider: str | None = None) -> Decision:
     weekly_threshold = threshold if weekly_threshold is None else weekly_threshold
-    name = NAMES.get(rows[0].provider if rows else "codex", "Codex")
+    name = NAMES[provider or (rows[0].provider if rows else "codex")]
     if not all(math.isfinite(line) and 0 <= line <= 100 for line in (threshold, weekly_threshold)):
         return Decision("error", "Thresholds must be between 0 and 100 percent")
     active = next((r for r in rows if r.active), None)
@@ -215,7 +215,7 @@ def tick(*, threshold: float = 90, weekly_threshold: float | None = None, dry_ru
             rows = quota.collect_quota((provider,), root=root, refresh=True)
     rows = [r for r in rows if (r.account, r.login_ref, r.active) in accounts]
     policies = load_policies(root, provider)
-    decision = decide(rows, threshold, weekly_threshold, policies=policies, families=families)
+    decision = decide(rows, threshold, weekly_threshold, policies=policies, families=families, provider=provider)
     if decision.kind != "switch":
         return decision
     since = time.time() - last_switch(root, provider)

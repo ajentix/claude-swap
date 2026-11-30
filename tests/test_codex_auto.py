@@ -147,6 +147,7 @@ class TestAgy:
 
     def test_no_active_login_names_antigravity(self):
         assert codex_auto.decide([agy_row("b", 0, 0)]).reason == "no active Antigravity login"
+        assert codex_auto.decide([], provider="agy").reason == "no active Antigravity login"
 
     def test_state_and_policy_files_are_not_saved_logins(self, tmp_path, monkeypatch):
         from claude_swap.providers import agy
