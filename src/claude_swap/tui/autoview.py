@@ -78,6 +78,7 @@ class AutoScreen(Screen):
     def __init__(self) -> None:
         super().__init__()
         self._engine: AutoSwitchEngine | None = None
+        self._companion = None
         self._settings = None
         # Session-only threshold adjustment (t, then arrows). Never written
         # to settings.json — same memory-only precedent as the dry-run
@@ -120,6 +121,8 @@ class AutoScreen(Screen):
     def on_unmount(self) -> None:
         if self._engine is not None:
             self._engine.stop()
+        if self._companion is not None:
+            self._companion.stop()
         # A session threshold must not outlive the engine it steered: unpin
         # the poll planner and put the bar tick back on the file value.
         self.app.switcher.clear_poll_policy_inputs()
@@ -226,6 +229,18 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
+        from claude_swap.providers.companion import ProviderAuto
+
+        self._companion = ProviderAuto(
+            self._emit_from_thread,
+            threshold=self._settings.threshold,
+            weekly_threshold=self._settings.weekly_threshold,
+            interval=self._settings.interval_seconds,
+            dry_run=dry_run,
+        )
+        # A daemon thread, not a Textual worker: the app waits for its workers
+        # on exit, and this loop only ends when the screen unmounts.
+        self._companion.start()
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -283,6 +298,8 @@ class AutoScreen(Screen):
     def _restart_engine(self, *, dry_run: bool) -> None:
         if self._engine is not None:
             self._engine.stop()
+        if self._companion is not None:
+            self._companion.stop()
         self._start_engine(dry_run=dry_run)
 
     def _update_badge(self) -> None:

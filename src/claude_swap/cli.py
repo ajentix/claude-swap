@@ -939,9 +939,21 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        from claude_swap.providers.companion import ProviderAuto
+
+        companion = ProviderAuto(
+            jsonl_emit if args.json else human_emit,
+            threshold=settings.threshold,
+            weekly_threshold=settings.weekly_threshold,
+            interval=settings.interval_seconds,
+            dry_run=args.dry_run,
+        )
         if args.once:
+            companion.hold()
+            companion.tick()
             sys.exit(engine.tick().value)
 
+        companion.start()
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         if not args.json:
@@ -953,7 +965,8 @@ Defaults live in settings.json in the backup root; flags override them.
             print(
                 dimmed(
                     f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}, every {settings.interval_seconds:.0f}s"
+                    f"{weekly}, every {settings.interval_seconds:.0f}s, "
+                    "Antigravity and Codex logins too"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )

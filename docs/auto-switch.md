@@ -63,6 +63,10 @@ An account whose refresh token has died is quarantined and reported until you ei
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
 
+## Antigravity and Codex logins
+
+The same `cswap auto` (and the TUI's auto screen) also moves the saved Antigravity and Codex logins before a limit, with the rules of `cswap agy auto` and `cswap codex auto` and the same `--threshold` and `--weekly-threshold` lines. A product with fewer than two saved logins is skipped. Every few seconds it also puts back the agy login it chose when an older agy session writes its own back to the keyring. The log shows a switch, a block or an error once, and dry-run reports what it would do without changing anything. In `--json` these events are `provider-switch`, `provider-blocked`, `provider-error`, `provider-kept` and `provider-would-switch`.
+
 ## Cron and systemd timers
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
