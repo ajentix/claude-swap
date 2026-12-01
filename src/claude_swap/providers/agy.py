@@ -37,6 +37,9 @@ PIN_NAME = ".active-pin.json"
 CLOUD_CODE = "https://daily-cloudcode-pa.googleapis.com/v1internal"
 HTTP_USER_AGENT = "antigravity/cli/1.5.20 (cswap; os_type={os}; auth_method=consumer)"
 HTTP_TIMEOUT = 20
+# The saved login itself no longer works (its refresh was refused), as Claude's "re-login needed".
+# An expired hourly access token is not this: the agy CLI renews it during the quota check.
+RELOGIN = "re-login needed: sign in to this account with agy, then run cswap agy add"
 
 
 class AgyAccounts(LocalAccounts):
@@ -281,7 +284,7 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
             while proc.poll() is None or any(reader.is_alive() for reader in readers):
                 if auth.wait(0.05) or too_large.is_set() or time.monotonic() >= end:
                     if auth.is_set():
-                        raise ProviderError("Authentication required. Sign in again with agy")
+                        raise ProviderError(RELOGIN)
                     if too_large.is_set():
                         raise ProviderError("Antigravity usage response exceeded the size limit")
                     raise ProviderError("Antigravity usage command timed out")
@@ -289,7 +292,7 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
             _kill_tree(proc)
             raise
         if auth.is_set():
-            raise ProviderError("Authentication required. Sign in again with agy")
+            raise ProviderError(RELOGIN)
         if too_large.is_set():
             raise ProviderError("Antigravity usage response exceeded the size limit")
         if proc.returncode != 0:

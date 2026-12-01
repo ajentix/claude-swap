@@ -138,7 +138,7 @@ def test_agy_authentication_message_kills_the_child(tmp_path):
                           "time.sleep(25)\n", encoding="utf-8")
     executable.chmod(0o700)
     before = time.monotonic()
-    with pytest.raises(common.ProviderError, match="Sign in again"):
+    with pytest.raises(common.ProviderError, match="re-login needed"):
         agy._scoped_usage(str(executable), tmp_path, common.child_environment())
     assert time.monotonic() - before < 5
 

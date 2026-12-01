@@ -344,6 +344,15 @@ def test_account_read_without_windows_keeps_its_last_bars(root):
     assert a.fetched_at == first.fetched_at
 
 
+def test_a_dead_login_drops_its_last_bars(root):
+    src = source(root, rows=[{"account": "a@example.com", "windows": [{"name": "Claude 5h", "used_pct": 40}]}])
+    external.fetch(src)
+    error = "re-login needed: sign in to this account with agy, then run cswap agy add"
+    (root / "agy.json").write_text(json.dumps([{"account": "a@example.com", "error": error, "windows": []}]), "utf-8")
+    (a,) = external.fetch(src, force=True)
+    assert a.windows == () and a.error == error
+
+
 class TestResetCreditsAndNotStarted:
     def test_watch_shows_scoped_glm_pack_counts(self, root, monkeypatch):
         from claude_swap.providers import quota

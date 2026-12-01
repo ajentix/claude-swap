@@ -339,7 +339,8 @@ def _keep_last_windows(previous: object, rows: list, previous_at: float | None =
     kept = []
     for row in rows:
         old = last.get(row.get("account")) if isinstance(row, dict) else None
-        if isinstance(row, dict) and not row.get("windows") and isinstance(old, dict) and old.get("windows"):
+        signed_out = isinstance(row, dict) and str(row.get("error") or "").startswith("re-login needed")
+        if isinstance(row, dict) and not row.get("windows") and isinstance(old, dict) and old.get("windows")                 and not signed_out:  # a dead login's last bars would read as a live account
             row = {**row, "windows": old["windows"], "fetched_at": old.get("fetched_at", previous_at),
                    "plan": row.get("plan") or old.get("plan"),
                    "error": f"{row.get('error') or 'not read'}; showing the last reading"}
