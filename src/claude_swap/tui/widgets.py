@@ -733,6 +733,11 @@ def ext_rows(acc: "ExternalAccount", prefix: str, width: int, label_w: int, *, p
             text.append(f"{label} ", style=palette.muted)
             text.append(bar_cells(None, bar_w, palette=palette))
             text.append(f"  {w.note or 'unavailable'}", style=palette.muted)
+        elif w.resets_at and oauth.window_reset_passed({"resets_at": w.resets_at}):
+            # The reading describes a window that has ended: no figure, when it ended (as Claude rows do).
+            ago, ago_full = _passed_reset_parts({"resets_at": w.resets_at}, time.time())
+            fits = 4 + label_w + 1 + bar_w + 15 + 2 + len(ago_full) <= width
+            text.append(usage_bar(label, None, ago_full if fits else ago, bar_w, palette=palette))
         else:
             text.append(usage_bar(label, w.used_pct, _ext_suffix(acc, w, width, label_w, bar_w) or None,
                                   bar_w, palette=palette))

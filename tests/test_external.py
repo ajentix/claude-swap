@@ -417,3 +417,19 @@ def test_claude_grants_are_told_apart_by_kind():
         {"kind": "7d", "count": 1, "expires": "2099-12-10T22:00:00+00:00"},
         {"kind": "Fable", "count": 2, "expires": "2099-03-09T07:59:00+00:00"},
     ]
+
+
+def test_a_window_past_its_reset_shows_no_figure_and_when_it_ended():
+    from datetime import datetime, timedelta, timezone
+
+    from claude_swap.tui.widgets import external_card_text
+
+    ended = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="seconds")
+    ahead = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+    acc = external.ExternalAccount("agy", "a@example.com", windows=(
+        external.ExternalWindow("Claude 5h", 100.0, ended), external.ExternalWindow("Gemini 5h", 40.0, ahead)))
+    lines = external_card_text(acc, 140, label_w=12).plain.splitlines()
+    claude = next(line for line in lines if "Claude 5h" in line)
+    gemini = next(line for line in lines if "Gemini 5h" in line)
+    assert "usage unknown" in claude and "reset 30m ago" in claude and "100%" not in claude
+    assert "40%" in gemini and "resets 1h 59m" in gemini
