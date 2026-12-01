@@ -633,3 +633,12 @@ class TestAgyPinOrder:
         with pytest.raises(agy.ProviderError):
             store.switch("new@example.com")
         assert common.read_json(store.directory / agy.PIN_NAME) == {"identity": "old@example.com", "at": 1}
+
+
+def test_agy_unused_window_has_no_reset():
+    data = {"command": {"name": "usage", "data": {"groups": [{"displayName": "Gemini Models", "buckets": [
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1, "resetTime": "2099-01-01T05:00:00Z"},
+        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.99, "resetTime": "2099-01-07T00:00:00Z"}]}]}}}
+    five, week = agy.parse_agy(data)
+    assert (five.remaining_pct, five.resets_at) == (100.0, None)
+    assert week.resets_at is not None

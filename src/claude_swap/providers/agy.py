@@ -220,8 +220,11 @@ def parse_agy(data: dict) -> tuple:
                 fraction = remaining.get("remainingFraction")
                 if fraction is None and remaining.get("case") == "remainingFraction":
                     fraction = remaining.get("value")
-            windows.append(window(f"{family} {period}", fraction, bucket.get("reset_time", bucket.get("resetTime")),
-                                  scale=100, disabled=bucket.get("disabled") is True))
+            reset = bucket.get("reset_time", bucket.get("resetTime"))
+            if isinstance(fraction, (int, float)) and fraction >= 1:
+                reset = None  # an unused window: the server sends now plus the window length, which moves each read
+            windows.append(window(f"{family} {period}", fraction, reset, scale=100,
+                                  disabled=bucket.get("disabled") is True))
     if not any(item.remaining_pct is not None or item.disabled for item in windows):
         raise ProviderError("Antigravity returned no quota windows")
     return tuple(windows)
