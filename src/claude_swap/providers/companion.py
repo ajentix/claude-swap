@@ -23,6 +23,7 @@ from claude_swap.exceptions import LockError
 
 from .common import ProviderError, home
 from .codex_auto import Decision, tick
+from . import codex_autoreset
 from .codex_policy import NAMES
 
 PROVIDERS = ("agy", "codex")
@@ -95,6 +96,20 @@ class ProviderAuto:
             self._last[provider] = key
             if kind == "switch" or (kind in ("blocked", "error", "would-switch") and not repeated):
                 self.emit(ProviderEvent(provider, kind, decision.reason, decision.source, decision.target))
+            if provider == "codex" and kind == "blocked":
+                self._reset()
+
+    def _reset(self) -> None:
+        """A blocked Codex login with nowhere to go: the reset-credit policy, if it is on."""
+        try:
+            result = codex_autoreset.check(root=self.root, dry_run=self.dry_run)
+        except (ProviderError, LockError, OSError, ValueError):
+            return
+        kind = {"reset": "reset", "would-reset": "would-reset", "unknown": "error", "error": "error"}.get(result.kind)
+        key = (f"reset-{result.kind}", result.reason)
+        if kind and (kind == "reset" or self._last.get("codex-reset") != key):
+            self.emit(ProviderEvent("codex", kind, result.reason))
+        self._last["codex-reset"] = key
 
     def run(self) -> None:
         """Hold the agy pin every few seconds and decide every interval, until stop()."""

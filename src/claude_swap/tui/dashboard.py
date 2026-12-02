@@ -407,6 +407,8 @@ class WatchScreen(AccountListScreen):
         self._fetching: set[str] = set()
         self._list_lock = asyncio.Lock()
         self._agy_note = ""
+        self._codex_reading: float | None = None
+        self._resets_seen = time.time()  # reset attempts after this are shown once
 
     def on_mount(self) -> None:
         self.watch(self.app, "refresh_status", self._on_refresh_status)
@@ -499,6 +501,35 @@ class WatchScreen(AccountListScreen):
         self._fetching.discard(name)
         self._external[name] = rows
         await self._sync_external()
+        reading = max((acc.fetched_at for acc in rows if acc.fetched_at), default=None)
+        if name == "codex" and reading and reading != self._codex_reading:
+            # A new Codex reading, not the stored one redrawn every few seconds.
+            self._codex_reading = reading
+            self.run_worker(self._codex_autoreset_blocking, thread=True, group="codex-autoreset",
+                            exclusive=True, exit_on_error=False)
+
+    def _codex_autoreset_blocking(self) -> None:
+        from claude_swap.providers import codex_autoreset
+        from claude_swap.providers.common import ProviderError
+
+        try:
+            codex_autoreset.check()
+        except (ProviderError, LockError, OSError, ValueError):
+            pass
+        entries = codex_autoreset.news(self._resets_seen)
+        if entries:
+            self._resets_seen = max(entry["at"] for entry in entries)
+            self.app.call_from_thread(self._codex_resets_shown, entries)
+
+    def _codex_resets_shown(self, entries: list[dict]) -> None:
+        from claude_swap.providers import codex_autoreset
+
+        for entry in entries:
+            done = entry.get("outcome") == "reset"
+            self.app.notify(codex_autoreset.describe(entry), title="Codex reset credit",
+                            severity="information" if done else "warning", timeout=30)
+        if any(entry.get("outcome") == "reset" for entry in entries):
+            self._external_tick(force=True)
 
     async def _sync_claude_header(self, listview: ListView, shown: bool) -> None:
         """With other products listed, the Claude accounts get a section title too."""

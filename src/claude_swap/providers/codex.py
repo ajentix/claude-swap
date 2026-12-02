@@ -92,7 +92,7 @@ class CodexAccounts(LocalAccounts):
     def stash_paths(self) -> list[Path]:
         paths = []
         for path in super().stash_paths():
-            if path.name.casefold() in {STATE_NAME, ".account-policy.json"}:
+            if path.name.casefold() in {STATE_NAME, ".account-policy.json", ".auto-reset.json"}:
                 continue
             if path.name.casefold() == LEGACY_STATE_NAME:
                 try:

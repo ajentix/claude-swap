@@ -159,6 +159,13 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
         if provider == "agy":
             auto.add_argument("--family", action="append", choices=("gemini", "claude"),
                               help="quota group to watch: gemini or claude (Claude and GPT); default both")
+    if provider == "codex":
+        autoreset = commands.add_parser("autoreset", help="Use a reset credit when the active login is blocked")
+        turn = autoreset.add_mutually_exclusive_group()
+        turn.add_argument("--on", action="store_const", const=True, dest="turn", help="turn the policy on")
+        turn.add_argument("--off", action="store_const", const=False, dest="turn", help="turn the policy off")
+        autoreset.add_argument("--dry-run", action="store_true", help="decide and report, never redeem")
+        autoreset.add_argument("--json", action="store_true")
     if "--" in argv:
         split = argv.index("--")
         tail, argv = argv[split + 1:], argv[:split]
@@ -167,6 +174,8 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
     args = parser.parse_args(argv)
     if tail and args.command != "run":
         parser.error("Only run takes arguments after --")
+    if args.command == "autoreset":
+        return _autoreset(args)
     if args.command == "auto":
         for threshold in (args.threshold, args.weekly_threshold):
             if threshold is not None and (not math.isfinite(threshold) or not 0 <= threshold <= 100):
@@ -206,6 +215,38 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
             print(message, file=sys.stderr)
         return 1
     return 0
+
+
+def _autoreset(args) -> int:
+    """One check of the Codex reset policy (watch and cswap auto run the same check)."""
+    from .codex_autoreset import check, enabled, set_enabled
+
+    if args.turn is not None:
+        set_enabled(args.turn)
+    if args.turn is not None and not args.dry_run:
+        state = "on" if enabled() else "off"
+        result = check() if args.turn else None
+        if args.json:
+            print(json.dumps({"provider": "codex", "autoreset": state,
+                              **({"kind": result.kind, "reason": result.reason} if result else {})}))
+        else:
+            print(f"Codex automatic reset is {state}" + (f". {result.human()}" if result else ""))
+        return 0 if result is None else result.exit_code
+    try:
+        result = check(dry_run=args.dry_run)
+    except (ProviderError, LockError, OSError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, ProviderError) else "Could not read Codex quota"
+        result = None
+        print(json.dumps({"provider": "codex", "kind": "error", "reason": message}) if args.json else message,
+              file=sys.stdout if args.json else sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"provider": "codex", "autoreset": "on" if enabled() else "off", "kind": result.kind,
+                          "reason": result.reason, "window": result.window, "reopens_at": result.reopens_at,
+                          "credits_left": result.credits_left}))
+    else:
+        print(result.human())
+    return result.exit_code
 
 
 def _auto(provider: str, args) -> int:

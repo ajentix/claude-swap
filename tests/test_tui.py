@@ -1601,6 +1601,44 @@ class TestWatchScreen:
             await pilot.pause()
             assert app.screen.query_one("#accounts", ListView).index is None
 
+    async def test_a_new_codex_reading_runs_the_reset_policy_and_shows_a_reset_once(self, tmp_path, monkeypatch):
+        from claude_swap import external
+        from claude_swap.providers import codex_autoreset
+
+        codex = external.ExternalAccount("codex", "a@example.com", active=True, switchable=True, fetched_at=100.0,
+                                         windows=(external.ExternalWindow("5h", 100.0),))
+        monkeypatch.setattr(external, "stored", lambda src: [codex] if src.name == "codex" else [])
+        monkeypatch.setattr(external, "fetch", lambda src, **_: external.stored(src))
+        checks, ticks, shown = [], [], []
+        entry = {"at": 10.0 ** 12, "outcome": "reset", "account": "a@example.com", "window": "5h",
+                 "reopens_at": "2099-01-01T13:49:14+00:00", "credits_left": 0}
+        pending = [entry]
+        monkeypatch.setattr(codex_autoreset, "check", lambda **_: checks.append(True))
+        monkeypatch.setattr(codex_autoreset, "news", lambda since, root=None: [e for e in pending if e["at"] > since])
+        app = make_app(self._fake(tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await settle(pilot)
+            screen = app.screen
+            monkeypatch.setattr(app, "notify", lambda message, **kw: shown.append((message, kw.get("title"))))
+            monkeypatch.setattr(screen, "_external_tick", lambda force=False: ticks.append(force))
+            checks.clear()
+            screen._codex_reading, screen._resets_seen = None, 0.0  # as if the screen had just opened
+            await screen._external_loaded("codex", [codex])
+            await screen._external_loaded("codex", [codex])  # the same reading redrawn: no second check
+            await pilot.pause(0.3)
+            await settle(pilot)
+            assert len(checks) == 1
+            assert [title for _, title in shown] == ["Codex reset credit"]
+            assert shown[0][0].startswith("Codex reset: a@example.com 5h was blocked until ")
+            assert True in ticks  # the reading is refreshed after a reset
+            await screen._external_loaded("codex", [external.ExternalAccount(
+                "codex", "a@example.com", active=True, fetched_at=200.0)])
+            await pilot.pause(0.3)
+            await settle(pilot)
+            assert len(checks) == 2 and len(shown) == 1  # shown once
+
     async def test_escape_disarms_then_leaves(self, tmp_path):
         fake = self._fake(tmp_path)
         app = make_app(fake)

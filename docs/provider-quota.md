@@ -86,6 +86,17 @@ An agy that started on another login writes that login back to the keyring each 
 
 The Antigravity heading in `cswap watch` counts the agy processes running and the account each holds: the one cswap installed last before it started, or "from before cswap's record" for an older one. Those older ones are the sessions that may write a login back.
 
+### Codex reset credits on a block
+
+```sh
+cswap codex autoreset --on       # spend a reset credit when the active login is blocked
+cswap codex autoreset --off
+cswap codex autoreset --dry-run  # what a check would do now, without redeeming
+cswap codex autoreset            # one check now
+```
+
+The policy is off until `--on`. When on, `cswap watch` (after each new Codex reading) and `cswap auto` (every pass) redeem one credit when the active login is blocked by its 5-hour or weekly limit, no other saved login has quota left, and the block would last more than 15 minutes. A block is paid once at most: a later reading that still shows it, another process or another check does not pay again, and an outcome left unknown is retried with the same request. A named model's own limit does not count. Each attempt is a line in `~/.cswap/codex/auto-resets.jsonl`, and the watch and the `cswap auto` log show it once. A credit resets the ChatGPT account, so every machine signed in to it is unblocked.
+
 An account on hold is excluded from automatic selection and can still be selected manually. Higher priority wins among accounts eligible under the threshold and improvement rules. Ties use remaining quota. Defaults are priority 0 and no hold. Policy follows the login when its label or slot changes. Dry-run shows each account's status, priority, headroom, and the selected account. A five-minute cooldown follows each automatic switch.
 
 `switch` saves the outgoing login before installing the selected one. `run` launches the CLI with a temporary profile and passes it the arguments after `--`. The user chooses the CLI action executed by `run`. Stashed files contain credentials and should be kept private. In the Textual quota screen, use `r` to refresh, arrows and Enter to switch, or the displayed number keys for the first nine inactive switchable accounts.
