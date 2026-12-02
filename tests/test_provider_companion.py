@@ -9,7 +9,7 @@ from claude_swap.providers.codex_auto import Decision
 
 
 def make(monkeypatch, tmp_path, decisions, *, saved=None, dry_run=False, pin=None):
-    saved = saved or {"agy": 3, "codex": 1}
+    saved = saved or {"agy": 3, "codex": 0}
     events, ticks, holds = [], [], []
 
     class Store:
@@ -35,11 +35,24 @@ def make(monkeypatch, tmp_path, decisions, *, saved=None, dry_run=False, pin=Non
     return auto, events, ticks, holds
 
 
-def test_only_products_with_somewhere_to_go_are_checked_with_the_auto_lines(monkeypatch, tmp_path):
+def test_every_product_with_a_login_is_checked_with_the_auto_lines(monkeypatch, tmp_path):
     auto, events, ticks, _ = make(monkeypatch, tmp_path, [Decision("no-switch", "a under its lines")])
     auto.tick()
-    assert ticks == [("agy", False, 85, 97)]  # one saved Codex login: nothing to switch to
+    assert ticks == [("agy", False, 85, 97)]  # no Codex login at all: nothing to check
     assert events == [] and auto.interval == companion.MIN_INTERVAL_S
+
+
+def test_a_single_login_is_checked_and_its_block_reported_once(monkeypatch, tmp_path):
+    # 2026-12-02: one Codex login was skipped and its 5h window ran out with nothing said.
+    reason = "a reached its line and there is no other saved login; 5h resets 22:49, 1 reset credit left"
+    decisions = [Decision("no-switch", "a under its lines"), Decision("blocked", reason, "a"),
+                 Decision("no-switch", "a under its lines"), Decision("blocked", reason, "a")]
+    auto, events, ticks, _ = make(monkeypatch, tmp_path, decisions, saved={"agy": 1, "codex": 1})
+    auto.tick()
+    auto.tick()
+    assert [t[0] for t in ticks] == ["agy", "codex", "agy", "codex"]
+    assert [(e.provider, e.kind, e.reason) for e in events] == [("codex", "blocked", reason)]
+    assert events[0].human() == f"Codex blocked: {reason}"
 
 
 def test_a_switch_is_always_reported_and_a_repeated_block_once(monkeypatch, tmp_path):

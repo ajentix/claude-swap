@@ -80,6 +80,25 @@ class TestDecide:
         assert load_policies(tmp_path)["preferred"] == Policy(priority=5, held=True)
 
 
+class TestSingleLogin:
+    def test_a_lone_login_at_its_line_says_when_it_reopens_and_the_credits_left(self):
+        from claude_swap.providers.common import ResetCredits
+
+        five = QuotaWindow("5h", 0.0, "2099-01-01T13:49:14+00:00")
+        week = QuotaWindow("7d", 84.0, "2099-01-07T08:49:14+00:00")
+        alone = ProviderAccountQuota("codex", "a", None, True, True, windows=(five, week), login_ref="a",
+                                     reset_credits=ResetCredits(1))
+        d = codex_auto.decide([alone])
+        assert d.kind == "blocked" and d.exit_code == codex_auto.BLOCKED
+        assert d.reason.startswith("a reached its line and there is no other saved login; 5h resets ")
+        assert d.reason.endswith(", 1 reset credit left")  # the 7d, under its line, is not what holds it
+        assert codex_auto.decide([replace(alone, windows=(replace(five, remaining_pct=50.0), week))]).kind == "no-switch"
+
+    def test_with_other_logins_the_reason_still_says_none_is_eligible(self):
+        d = codex_auto.decide([row("a", 95, 0, active=True), replace(row("b", 0, 0), status="error")])
+        assert (d.kind, d.reason) == ("blocked", "a reached its line and no saved login is eligible")
+
+
 class TestTick:
     @pytest.fixture
     def env(self, tmp_path, monkeypatch):

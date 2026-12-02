@@ -29,7 +29,10 @@ import math
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
+
+from claude_swap.oauth import reset_clock_string
 
 from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 
@@ -106,6 +109,27 @@ def left(row: ProviderAccountQuota, families: tuple[str, ...] | None = None) -> 
     return min(values) if values else None
 
 
+def _held_until(row: ProviderAccountQuota, threshold: float, weekly_threshold: float,
+                families: tuple[str, ...] | None = None) -> str:
+    """'; 5h resets 22:49, 1 reset credit left' for a login at its line: when the
+    windows holding it reopen, and the credits that could reopen them now."""
+    over = [w for w in _ordinary_windows(row, families) if w.resets_at and (
+        w.disabled or (w.remaining_pct is not None
+                       and _line(w, threshold, weekly_threshold) - (100 - w.remaining_pct) <= 0))]
+    parts = []
+    try:
+        last = max(over, key=lambda w: datetime.fromisoformat(w.resets_at)) if over else None
+        if last is not None:
+            parts.append(f"{last.name} resets " + reset_clock_string(
+                datetime.fromisoformat(last.resets_at), datetime.now(timezone.utc)))
+    except (TypeError, ValueError):
+        pass
+    credits = row.reset_credits
+    if credits is not None and credits.available_count:
+        parts.append(f"{credits.available_count} reset credit{'' if credits.available_count == 1 else 's'} left")
+    return "; " + ", ".join(parts) if parts else ""
+
+
 def decide(rows: list[ProviderAccountQuota], threshold: float = 90, weekly_threshold: float | None = None,
            *, margin: float = MARGIN_PCT, policies: dict[str, Policy] | None = None,
            families: tuple[str, ...] | None = None, provider: str | None = None) -> Decision:
@@ -153,7 +177,10 @@ def decide(rows: list[ProviderAccountQuota], threshold: float = 90, weekly_thres
     candidates = [r for r in rows if not r.active and r.switchable and r.status == "ok"
                   and not policy(r).held and room(r, threshold, weekly_threshold, families) is not None]
     if not candidates:
-        return decision("blocked", f"{active.account} reached its line and no saved login is eligible")
+        others = any(not r.active for r in rows)
+        return decision("blocked", f"{active.account} reached its line and "
+                        f"{'no saved login is eligible' if others else 'there is no other saved login'}"
+                        + _held_until(active, threshold, weekly_threshold, families))
     under = [r for r in candidates if room(r, threshold, weekly_threshold, families) > 0
              and room(r, threshold, weekly_threshold, families) - active_room >= margin]
     if under:
@@ -171,7 +198,8 @@ def decide(rows: list[ProviderAccountQuota], threshold: float = 90, weekly_thres
         best = max(rescue, key=lambda r: (policy(r).priority, left(r, families) or 0))
         return decision("switch", f"{best.account} has more quota left "
                         f"({left(best, families):.0f}% vs {now_left:.0f}%, priority {policy(best).priority})", best.account)
-    return decision("blocked", "every login is over its lines and none has meaningfully more left")
+    return decision("blocked", "every login is over its lines and none has meaningfully more left"
+                    + _held_until(active, threshold, weekly_threshold, families))
 
 
 def _state_path(root: Path, provider: str = "codex") -> Path:

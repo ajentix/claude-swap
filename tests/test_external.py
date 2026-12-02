@@ -290,6 +290,23 @@ class TestCodex:
         }, ())
         assert [(w.name, w.remaining_pct) for w in windows] == [("credits", 64.0)]
 
+    def test_a_block_marks_the_full_window_and_keeps_the_others_figures(self):
+        from claude_swap.providers.codex import parse_codex
+
+        # 2026-12-02 wham/usage after a 5h block: the week had 84% left.
+        windows, _ = parse_codex({"plan_type": "plus", "rate_limit": {
+            "allowed": False, "limit_reached": True,
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": 4102444800},
+            "secondary_window": {"used_percent": 16, "limit_window_seconds": 604800, "reset_at": 4102444900}}}, ())
+        assert [(w.name, w.remaining_pct, w.disabled) for w in windows] == [("5h", 0.0, False), ("7d", 84.0, False)]
+        # Blocked with no window at its limit: the reason is not in the figures, so every window reads blocked.
+        windows, _ = parse_codex({"rate_limit": {
+            "allowed": False, "primary_window": {"used_percent": 40, "limit_window_seconds": 18000},
+            "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800}}}, ())
+        assert [w.disabled for w in windows] == [True, True]
+        windows, _ = parse_codex({"rate_limit": {"limit_reached": True}}, ())
+        assert [(w.name, w.disabled) for w in windows] == [("Codex", True)]
+
     def test_cloudflare_403_is_an_edge_block(self, monkeypatch):
         import io
         from urllib.error import HTTPError

@@ -5,8 +5,10 @@ to it, so one ``cswap auto`` (the CLI or the TUI's auto screen) also moves the
 agy and Codex logins before a limit, with the rules of ``cswap agy auto`` and
 ``cswap codex auto`` (``codex_auto.tick``) and the same switch lines, and keeps
 the agy login it chose when an older agy writes its own back
-(``AgyAccounts.hold_pin``). A product with fewer than two saved logins has
-nowhere to go and is skipped. Dry-run decides and reports, and changes nothing.
+(``AgyAccounts.hold_pin``). A product with a single login has nowhere to go
+but is still checked, so reaching its line is reported once, with when it
+reopens and the reset credits left. Dry-run decides and reports, and changes
+nothing.
 """
 
 from __future__ import annotations
@@ -78,7 +80,7 @@ class ProviderAuto:
         for provider in PROVIDERS:
             try:
                 accounts, _ = self._store(provider).roster()
-                if sum(1 for account in accounts if account.path is not None or account.active) < 2:
+                if not any(account.path is not None or account.active for account in accounts):
                     continue
                 decision = tick(threshold=self.threshold, weekly_threshold=self.weekly_threshold,
                                 dry_run=self.dry_run, provider=provider, root=self.root)

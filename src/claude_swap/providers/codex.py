@@ -139,8 +139,10 @@ def parse_codex(data: dict, secrets: tuple[str, ...]) -> tuple:
             limits.append((f"{name} ", object_dict(item.get("rate_limit"))))
     windows = []
     for prefix, limit in limits:
+        # allowed/limit_reached cover the whole limit: the full window shows it at 100%,
+        # the other keeps its figure. Only a block no window explains marks them all.
         blocked = limit.get("allowed") is False or limit.get("limit_reached") is True
-        start = len(windows)
+        entries = []
         for key, default in (("primary_window", "5h"), ("secondary_window", "7d")):
             entry = object_dict(limit.get(key))
             if not entry:
@@ -149,9 +151,11 @@ def parse_codex(data: dict, secrets: tuple[str, ...]) -> tuple:
             reset = entry.get("reset_at", entry.get("resets_at"))
             if reset is None and type(entry.get("reset_after_seconds")) in (float, int):
                 reset = time.time() + entry["reset_after_seconds"]
-            windows.append(window(prefix + label, entry.get("used_percent"), reset,
-                                  offset=100, scale=-1, disabled=blocked))
-        if blocked and not prefix and len(windows) == start:
+            entries.append((prefix + label, entry.get("used_percent"), reset))
+        full = any(type(used) in (int, float) and used >= 100 for _, used, _ in entries)
+        for name, used, reset in entries:
+            windows.append(window(name, used, reset, offset=100, scale=-1, disabled=blocked and not full))
+        if blocked and not prefix and not entries:
             windows.append(window("Codex", None, disabled=True))
     # Team/Enterprise: a monthly credit pool instead of (or beside) the windows.
     spend = object_dict(object_dict(data.get("spend_control")).get("individual_limit")) \
