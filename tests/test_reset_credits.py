@@ -237,7 +237,8 @@ def test_claude_reset_inventory_uses_newer_matching_session_credential(
     org = "cc38cbb0-f934-4ab0-afd9-a73221993c76"
     email = "user@example.com"
     slot = json.dumps({"claudeAiOauth": {"accessToken": "slot-access", "expiresAt": 1000}})
-    profile = json.dumps({"claudeAiOauth": {"accessToken": "session-access", "expiresAt": profile_expiry}})
+    profile = json.dumps({"claudeAiOauth": {"accessToken": "session-access", "refreshToken": "session-refresh",
+                                            "expiresAt": profile_expiry}})
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     creds_path = session_dir / ".credentials.json"

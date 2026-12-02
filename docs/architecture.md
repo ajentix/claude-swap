@@ -15,6 +15,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Surfaces.** They parse input and render output, and hold no account logic.
 
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
+- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
 
@@ -45,6 +46,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Looking for | Search for |
 |---|---|
 | Slot lookup, aliases, reordering | `resolve_account`, `set_alias`, `swap_accounts`, `move_account` |
+| Which slot is active | `_active_slot`, `current_account_number` |
 | Per-account threshold, priority, disable | `set_account_threshold`, `set_account_priority`, `set_account_disabled` |
 | Refreshing a stored token | `consume_backup_grant` |
 | Adding and removing accounts | `add_account`, `add_account_from_token`, `login_account`, `remove_account` |
@@ -132,11 +134,12 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **No network under a store lock.** A switch does only local I/O under its locks, and the usage store releases its lock before a fetch. A dedicated login gate can span a token refresh. Codex takes its per-login gate before the account store lock so a refresh, activation, and scoped session of that login cannot consume or install the same token concurrently.
 - **A used refresh token's successor is never dropped.** Once the refresh is posted, the new credential is persisted or stashed, whatever else fails.
 - **A live credential enters a slot only when it is known to belong there.** Writing another account's credential into a slot destroys that slot's only refresh token.
+- **The active slot is read from the live login.** `_active_slot` decides it. The account `.claude.json` names is only its fallback, because another program signed in to a different account can rewrite that name. Ask `current_account_number` instead of matching the config yourself. The answer is for display and for choosing: it never licenses a credential write.
 - **The usage store persists readings and fetch state only.** Labels such as "token expired" are derived on every pass and never written.
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
-- **Import direction.** `session.py`, `signin.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`.
+- **Import direction.** `session.py`, `signin.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
 
 ## Tests
