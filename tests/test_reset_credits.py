@@ -64,6 +64,25 @@ def test_claude_distinguishes_fable_from_full_reset():
     assert offers[1].unavailable_reason == "Claude has not selected this credit as next"
 
 
+def test_claude_labels_say_whether_a_grant_lifts_the_weekly_limit():
+    """The 12-04 inventory of a Max login: the full reset was spent, two Fable resets were left. As "Claude reset /
+    Included weekly overage" the Fable ones read like weekly-limit resets and an agent planned to spend one at 99%."""
+    raw = claude_usage(next_grant_id="fable-12mo", grants=[
+        {"id": "full-2611", "label": "One full limit reset (November 2026)", "resets_left": 1, "paused": False,
+         "usable_now": False, "clears": ["seven_day", "seven_day_overage_included"], "ends_at": "2099-01-02T00:00:00Z"},
+        {"id": "fable-12mo", "label": "New model launch: one more Fable reset at 12 months' tenure", "resets_left": 1,
+         "paused": False, "usable_now": True, "use_requires_limit": False,
+         "clears": ["seven_day_overage_included"], "ends_at": "2099-01-03T00:00:00Z"},
+    ])
+    _, offers = reset_credits.claude_reset_offers(raw)
+    assert [(o.label, o.windows) for o in offers] == [
+        ("Weekly reset", ("7d", "Fable 7d")), ("Fable reset", ("Fable 7d",)),
+    ]
+    assert reset_credits.claude_reset_label(["all"]) == "Weekly reset"
+    assert reset_credits.claude_reset_label(["five_hour"]) == "5h reset"
+    assert reset_credits.claude_reset_label([]) == "Claude reset"
+
+
 @pytest.mark.parametrize(("changes", "reason"), [
     ({"at_limit": False}, "Reach a usage limit first"),
     ({"cooldown_until": "2099-01-01T00:00:00Z"}, "Wait for the cooldown to end"),

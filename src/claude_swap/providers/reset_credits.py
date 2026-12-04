@@ -30,7 +30,9 @@ class ResetOffer:
 CLAUDE_WINDOWS = {
     "five_hour": "5h", "seven_day": "7d", "seven_day_fable": "Fable 7d",
     "fable": "Fable", "seven_day_sonnet": "Sonnet 7d",
-    "seven_day_overage_included": "Included weekly overage",
+    # Fable's own weekly bucket (unified header 7d_oi, oauth._UNIFIED_SCOPED_WINDOWS). Shown as "Fable 7d", the name
+    # every other cswap view uses: as "Included weekly overage" a Fable-only grant read like a weekly-limit reset.
+    "seven_day_overage_included": "Fable 7d",
     "all": "All usage limits",
 }
 
@@ -49,6 +51,21 @@ def _bound(data: dict, key: str) -> str | None:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def claude_reset_label(clears) -> str:
+    """Name a Claude grant by what it clears: whether it lifts the account's weekly limit is what a reader decides on.
+
+    "Fable reset" (only Fable's weekly bucket; the 7d limit stays), "Weekly reset" (the 7d limit, whatever else
+    it also clears), "5h reset", else "Claude reset"."""
+    clears = {c for c in clears or () if isinstance(c, str)}
+    if "seven_day" in clears or "all" in clears:
+        return "Weekly reset"
+    if clears and all("overage_included" in c or "fable" in c for c in clears):
+        return "Fable reset"
+    if clears == {"five_hour"}:
+        return "5h reset"
+    return "Claude reset"
 
 
 def claude_reset_offers(data: dict, *, now: str | None = None) -> tuple[ResetCredits | None, list[ResetOffer]]:
@@ -96,7 +113,7 @@ def claude_reset_offers(data: dict, *, now: str | None = None) -> tuple[ResetCre
             (grant.get("usable_now") is not True or grant.get("blocking"), "Claude has held this credit"),
         )
         reason = next((message for blocked, message in restrictions if blocked), None)
-        held.append(ResetOffer(credit_id, expires, remaining, scopes, reason is None, "Claude reset",
+        held.append(ResetOffer(credit_id, expires, remaining, scopes, reason is None, claude_reset_label(raw_scopes),
                                unavailable_reason=reason))
     return ResetCredits(sum(x.remaining for x in held), _next_expiry(held), sum(x.usable for x in held), cooldown), held
 
