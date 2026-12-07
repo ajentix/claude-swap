@@ -63,6 +63,10 @@ An account whose refresh token has died is quarantined and reported until you ei
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
 
+On some accounts, Claude Code 2.1.333 and newer stop an already-open interactive session when the login changes under it, with "This session belongs to another account". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked.
+
+From Claude Code 2.1.337 you can turn the dialog off: set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell, or in the `env` block of `~/.claude/settings.json`. A project's `.claude/settings.json` cannot set it. The dialog's "Continue, and don't ask again for …" choice does the same for one pair of accounts, in one direction.
+
 ## Antigravity and Codex logins
 
 The same `cswap auto` (and the TUI's auto screen) also moves the saved Antigravity and Codex logins before a limit, with the rules of `cswap agy auto` and `cswap codex auto` and the same `--threshold` and `--weekly-threshold` lines. A product with a single login has nowhere to switch to, but it is still checked: when that login reaches its line the log says so once, with the window that holds it, when it reopens and the reset credits left (`Codex blocked: a reached its line and there is no other saved login; 5h resets 22:49, 1 reset credit left`). A product with no login is skipped. With `cswap codex autoreset --on`, a blocked Codex login with nowhere to go also spends a reset credit; see [provider quota](provider-quota.md#codex-reset-credits-on-a-block). Every few seconds it also puts back the agy login it chose when an older agy session writes its own back to the keyring. The log shows a switch, a block or an error once, and dry-run reports what it would do without changing anything. In `--json` these events are `provider-switch`, `provider-blocked`, `provider-error`, `provider-kept` and `provider-would-switch`.
