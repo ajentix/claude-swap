@@ -17,6 +17,8 @@ class Policy:
 
 
 POLICY_NAME = ".account-policy.json"
+CONFIG_NAME = ".auto-config.json"
+AGY_FAMILIES = ("gemini", "claude")
 NAMES = {"codex": "Codex", "agy": "Antigravity"}
 
 
@@ -58,3 +60,39 @@ def set_policy(root: Path, identity: str, *, priority: int | None = None,
             policies[identity] = updated
         write_json(path, {key: vars(value) for key, value in policies.items()})
         return updated
+
+
+def load_families(root: Path, provider: str = "agy") -> tuple[str, ...] | None:
+    """Saved Antigravity quota groups watched by auto-switch, or None for all."""
+    try:
+        data = read_json(root / provider / CONFIG_NAME) or {}
+        raw = data.get("families")
+        if raw is None:
+            return None
+        if not isinstance(raw, list) or not raw or not all(item in AGY_FAMILIES for item in raw):
+            raise ValueError
+        ordered = tuple(dict.fromkeys(raw))
+        return None if set(ordered) == set(AGY_FAMILIES) else ordered
+    except (OSError, ValueError):
+        raise ProviderError(f"Cannot read {NAMES[provider]} auto-switch config") from None
+
+
+def set_families(root: Path, families: tuple[str, ...] | None, provider: str = "agy") -> tuple[str, ...] | None:
+    path = root / provider / CONFIG_NAME
+    cleaned = None
+    if families is not None:
+        ordered = tuple(dict.fromkeys(families))
+        if not ordered or not all(item in AGY_FAMILIES for item in ordered):
+            raise ProviderError("Invalid Antigravity quota group")
+        cleaned = None if set(ordered) == set(AGY_FAMILIES) else ordered
+    with decision_lock(root, provider):
+        data = read_json(path) or {}
+        if cleaned is None:
+            data.pop("families", None)
+        else:
+            data["families"] = list(cleaned)
+        if data:
+            write_json(path, data)
+        else:
+            path.unlink(missing_ok=True)
+        return cleaned

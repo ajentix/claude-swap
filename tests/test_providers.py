@@ -634,6 +634,37 @@ class TestAgyPinOrder:
             store.switch("new@example.com")
         assert common.read_json(store.directory / agy.PIN_NAME) == {"identity": "old@example.com", "at": 1}
 
+    def test_repeated_hold_pin_restores_do_not_duplicate_history(self, monkeypatch, tmp_path):
+        store = agy.AgyAccounts(tmp_path / ".cswap")
+        logins = {email: store.parse(agy_document(email)) for email in ("old@example.com", "new@example.com")}
+        for email, login in logins.items():
+            common.write_json(store.directory / f"{email}.json", login.data)
+        live = {"login": logins["old@example.com"]}
+        monkeypatch.setattr(store, "read_active", lambda: live["login"])
+        monkeypatch.setattr(store, "write_active", lambda login: live.update(login=login))
+        store.switch("new@example.com")
+        first_pin = common.read_json(store.directory / agy.PIN_NAME)
+        assert [ident for _, ident in first_pin["history"]] == ["new@example.com"]
+        for _ in range(5):
+            live["login"] = logins["old@example.com"]
+            assert store.hold_pin() is not None
+        after_pin = common.read_json(store.directory / agy.PIN_NAME)
+        assert after_pin["history"] == first_pin["history"]
+        store.switch("old@example.com")
+        final_pin = common.read_json(store.directory / agy.PIN_NAME)
+        assert [ident for _, ident in final_pin["history"]] == ["new@example.com", "old@example.com"]
+
+    def test_stale_expected_active_never_touches_the_pin(self, monkeypatch, tmp_path):
+        store = agy.AgyAccounts(tmp_path / ".cswap")
+        logins = {email: store.parse(agy_document(email)) for email in ("a@example.com", "b@example.com")}
+        for email, login in logins.items():
+            common.write_json(store.directory / f"{email}.json", login.data)
+        monkeypatch.setattr(store, "read_active", lambda: logins["b@example.com"])
+        common.write_json(store.directory / agy.PIN_NAME, {"identity": "b@example.com", "at": 42})
+        with pytest.raises(agy.ProviderError, match="active login changed"):
+            store.switch("a@example.com", expected_active="a@example.com")
+        assert common.read_json(store.directory / agy.PIN_NAME) == {"identity": "b@example.com", "at": 42}
+
 
 def test_agy_unused_window_has_no_reset():
     data = {"command": {"name": "usage", "data": {"groups": [{"displayName": "Gemini Models", "buckets": [
@@ -642,3 +673,86 @@ def test_agy_unused_window_has_no_reset():
     five, week = agy.parse_agy(data)
     assert (five.remaining_pct, five.resets_at) == (100.0, None)
     assert week.resets_at is not None
+
+
+def test_agy_quota_reads_plan_from_paid_or_current_tier(monkeypatch, tmp_path):
+    store = agy.AgyAccounts(tmp_path)
+    document = agy_document("first@example.com")
+    document["token"]["expiry"] = "2099-01-01T00:00:00Z"
+    account = SimpleNamespace(label="first@example.com", number="1", active=True, login=store.parse(document))
+
+    def make_post(assist):
+        def post(method, body, access):
+            if method == "loadCodeAssist":
+                return assist
+            return {"groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.5}]}]}
+        return post
+
+    monkeypatch.setattr(agy, "_post", make_post({"paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}}))
+    assert agy.agy_quota(store, account).plan == "Ultra"
+    monkeypatch.setattr(agy, "_post", make_post({"currentTier": {"id": "g1-pro-tier"}}))
+    assert agy.agy_quota(store, account).plan == "Pro"
+    monkeypatch.setattr(agy, "_post", make_post({"paidTier": {"id": "custom", "name": "test-access"}}))
+    assert agy.agy_quota(store, account).plan == "<key>"
+
+
+def test_agy_quota_preserves_refreshed_active_token_only_when_unchanged(monkeypatch, tmp_path):
+    store = agy.AgyAccounts(tmp_path)
+    original = store.parse(agy_document("first@example.com"))
+    path = store.directory / "first@example.com.json"
+    common.write_json(path, original.data)
+    account = agy.Account("1", original.label, original, True, path)
+    live = {"login": original}
+    writes = []
+    monkeypatch.setattr(store, "read_active", lambda: live["login"])
+    monkeypatch.setattr(store, "write_active", lambda login: (writes.append(login), live.update(login=login)))
+    monkeypatch.setattr(agy.agy_keyring, "available_ram", lambda: None)
+    monkeypatch.setattr(agy.shutil, "which", lambda _: "agy")
+
+    def renew(_exe, profile, _env):
+        updated = {**original.data, "token": {**original.data["token"], "access_token": "renewed-access"}}
+        common.write_json(profile / store.relative_auth, updated)
+        return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini", "buckets": [{"window": "5h", "remaining_fraction": 0.8}]}]}}}
+
+    monkeypatch.setattr(agy, "_scoped_usage", renew)
+    assert agy.agy_quota(store, account).status == "ok"
+    assert len(writes) == 1 and live["login"].data["token"]["access_token"] == "renewed-access"
+    assert common.read_json(path)["token"]["access_token"] == "renewed-access"
+
+    # When the live keyring already moved ahead, the stale account refresh does not overwrite it.
+    assert agy.agy_quota(store, account).status == "ok"
+    assert len(writes) == 1
+
+
+def test_agy_held_inactive_account_skips_cli_fallback(monkeypatch, tmp_path):
+    from claude_swap.providers.codex_policy import set_policy
+
+    store = agy.AgyAccounts(tmp_path)
+    login = store.parse(agy_document("held@example.com"))
+    set_policy(tmp_path, login.identity, held=True, provider="agy")
+    monkeypatch.setattr(agy.shutil, "which", lambda _: pytest.fail("held inactive account must not spawn agy"))
+    row = agy.agy_quota(store, agy.Account("2", login.label, login, active=False))
+    assert row.status == "skipped" and "held" in (row.error or "").lower()
+
+
+def test_agy_scoped_usage_prefers_usage_subcommand_and_falls_back_only_when_unknown(monkeypatch, tmp_path):
+    seen = []
+    payload = b'{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'
+
+    def fake_run(_exe, args, _home, _env):
+        seen.append(args)
+        if args == ["usage", "--json"]:
+            return b"", b"error: unknown command 'usage'", 1
+        return payload, b"", 0
+
+    monkeypatch.setattr(agy, "_run_usage_command", fake_run)
+    assert agy._scoped_usage("agy", tmp_path, {})["status"] == "SUCCESS"
+    assert seen == [["usage", "--json"], ["-p", "/usage", "--output-format", "json"]]
+
+    seen.clear()
+    monkeypatch.setattr(agy, "_run_usage_command", lambda _e, args, _h, _env: (seen.append(args) or (b"", b"network error", 1)))
+    with pytest.raises(common.ProviderError, match="usage command failed"):
+        agy._scoped_usage("agy", tmp_path, {})
+    assert seen == [["usage", "--json"]]

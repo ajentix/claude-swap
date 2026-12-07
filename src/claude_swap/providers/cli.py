@@ -148,6 +148,9 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
         hold = policy.add_mutually_exclusive_group()
         hold.add_argument("--hold", action="store_const", const=True, dest="held")
         hold.add_argument("--release", action="store_const", const=False, dest="held")
+        if provider == "agy":
+            policy.add_argument("--family", action="append", choices=("gemini", "claude", "all"),
+                                help="default quota group(s) watched by auto-switch (all = both)")
         policy.add_argument("--json", action="store_true")
         auto = commands.add_parser("auto", help="Switch to another saved login before a limit")
         auto.add_argument("--threshold", type=float, default=90, help="5-hour line, %% used (default 90)")
@@ -186,6 +189,9 @@ def provider_command(provider: str, argv: list[str], prog: str) -> int:
     store = SWITCHERS[provider](home())
     try:
         if args.command == "policy":
+            requested_families = getattr(args, "family", None)
+            if requested_families and "all" in requested_families and len(set(requested_families)) > 1:
+                parser.error("--family all cannot be combined with gemini or claude")
             if args.account is None and (args.priority is not None or args.held is not None):
                 parser.error("Select an account when editing policy")
             return _policy(provider, args, store)
@@ -282,9 +288,16 @@ def _auto(provider: str, args) -> int:
 
 
 def _policy(provider: str, args, store) -> int:
-    from .codex_policy import Policy, load_policies, set_policy
+    from .codex_policy import Policy, load_families, load_policies, set_families, set_policy
 
     root = store.directory.parent
+    families = None
+    if provider == "agy":
+        requested = getattr(args, "family", None)
+        if requested is not None:
+            families = set_families(root, None if "all" in requested else tuple(requested), provider)
+        else:
+            families = load_families(root, provider)
     policies = load_policies(root, provider)
     if args.account is None:
         accounts, _ = store.roster()
@@ -298,8 +311,13 @@ def _policy(provider: str, args, store) -> int:
     rows = [{"account": account.label, "number": account.number, "active": account.active,
              **vars(policies.get(account.login.identity, Policy()))} for account in accounts]
     if args.json:
-        print(json.dumps({"provider": provider, "accounts": rows}))
+        payload = {"provider": provider, "accounts": rows}
+        if provider == "agy":
+            payload["families"] = list(families) if families is not None else ["gemini", "claude"]
+        print(json.dumps(payload))
     for row in rows if not args.json else ():
         print(f"{row['number']}  {row['account']}  priority {row['priority']}  "
               f"{'held' if row['held'] else 'eligible'}")
+    if not args.json and provider == "agy" and families is not None:
+        print(f"auto-switch families: {', '.join(families)}")
     return 0

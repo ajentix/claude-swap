@@ -37,10 +37,11 @@ from claude_swap.oauth import reset_clock_string
 from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 
 from .common import ProviderAccountQuota, QuotaWindow, home
-from .codex_policy import NAMES, Policy, decision_lock, load_policies
+from .codex_policy import NAMES, Policy, decision_lock, load_families, load_policies
 
 COOLDOWN_S = 300.0
 MARGIN_PCT = 10.0
+RESCUE_MIN_GAIN_PCT = 1.0
 STATE_NAME = ".auto-state.json"
 LEGACY_STATE_NAME = "auto_state.json"
 
@@ -192,8 +193,8 @@ def decide(rows: list[ProviderAccountQuota], threshold: float = 90, weekly_thres
     if any(room(r, threshold, weekly_threshold, families) > 0 for r in candidates):
         return decision("blocked", "No login below its lines has enough additional room")
     now_left = left(active, families) or 0
-    rescue = [r for r in candidates if (left(r, families) or 0) > now_left
-              and (left(r, families) or 0) >= min(2 * now_left, now_left + 3)]
+    min_gain = min(max(now_left, RESCUE_MIN_GAIN_PCT), 3.0)
+    rescue = [r for r in candidates if (left(r, families) or 0) >= now_left + min_gain]
     if rescue:
         best = max(rescue, key=lambda r: (policy(r).priority, left(r, families) or 0))
         return decision("switch", f"{best.account} has more quota left "
@@ -243,7 +244,15 @@ def tick(*, threshold: float = 90, weekly_threshold: float | None = None, dry_ru
         rows = quota.collect_quota((provider,), root=root)
         if {(r.account, r.login_ref, r.active) for r in rows if r.account != "-"} != accounts:
             rows = quota.collect_quota((provider,), root=root, refresh=True)
+    raw_rows = rows
     rows = [r for r in rows if (r.account, r.login_ref, r.active) in accounts]
+    active_account = next((account for account in roster if account.active), None)
+    if active_account is not None and not any(r.active for r in rows):
+        placeholder = next((r for r in raw_rows if r.status in ("pending", "backoff")), None)
+        reason = placeholder.error or placeholder.status if placeholder else "waiting for fresh reading"
+        return Decision("no-switch", f"{active_account.label}: usage unknown ({reason})", active_account.label)
+    if provider == "agy" and families is None:
+        families = load_families(root, provider)
     policies = load_policies(root, provider)
     decision = decide(rows, threshold, weekly_threshold, policies=policies, families=families, provider=provider)
     if decision.kind != "switch":

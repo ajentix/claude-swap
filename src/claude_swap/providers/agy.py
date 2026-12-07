@@ -20,7 +20,7 @@ from pathlib import Path
 from . import agy_keyring
 from .accounts import Account, LocalAccounts, Login
 from .common import (
-    ProviderAccountQuota, ProviderError, child_environment, email_label, jwt_claims,
+    ProviderAccountQuota, ProviderError, child_environment, display_text, email_label, jwt_claims,
     object_dict, objects, process_options, read_json, timestamp, window, write_json,
 )
 
@@ -40,6 +40,13 @@ HTTP_TIMEOUT = 20
 # The saved login itself no longer works (its refresh was refused), as Claude's "re-login needed".
 # An expired hourly access token is not this: the agy CLI renews it during the quota check.
 RELOGIN = "re-login needed: sign in to this account with agy, then run cswap agy add"
+TIER_LABELS = {
+    "free-tier": "Free",
+    "standard-tier": "Standard",
+    "g1-pro-tier": "Pro",
+    "g1-ultra-tier": "Ultra",
+}
+_UNKNOWN_SUBCOMMAND = (b"unknown command", b"unknown subcommand", b"unrecognized command", b"no such command")
 
 
 class AgyAccounts(LocalAccounts):
@@ -80,11 +87,11 @@ class AgyAccounts(LocalAccounts):
 
     def stash_paths(self) -> list[Path]:
         from .codex_auto import STATE_NAME
-        from .codex_policy import POLICY_NAME
+        from .codex_policy import CONFIG_NAME, POLICY_NAME
 
         legacy = Path.home() / ".nova" / "agy"
         saved = [path for path in super().stash_paths()
-                 if path.name.casefold() not in {STATE_NAME, POLICY_NAME, PIN_NAME}]
+                 if path.name.casefold() not in {STATE_NAME, POLICY_NAME, PIN_NAME, CONFIG_NAME}]
         return [*saved, *sorted(legacy.glob("*.json"))]
 
     def _native(self) -> bytes | None:
@@ -110,29 +117,32 @@ class AgyAccounts(LocalAccounts):
         else:
             write_json(Path.home() / self.relative_auth, login.data)
 
-    def switch(self, identifier: str, *, expected_identity: str | None = None,
-               expected_active: str | None = None) -> str:
-        # The pin goes first. hold_pin() (watch, cswap auto) reads the pin and
-        # the keyring without the store lock; written after the keyring, a
-        # check landing in between would see the old pin and this new login
-        # and switch it straight back.
-        target, _ = self._resolve(identifier)
+    def _before_switch(self, target: Account) -> tuple[Path, dict | None]:
+        # Written under LocalAccounts._lock() immediately before write_active() so
+        # hold_pin() (watch, cswap auto) never sees the old pin next to the new login
+        # and concurrent switches cannot stomp or revert each other's pin.
         path = self.directory / PIN_NAME
         try:
             previous = read_json(path)
         except (OSError, ValueError):
             previous = None
         now = time.time()
-        history = [*self._history()[-49:], [now, target.login.identity]]
+        history = self._history()
+        # Consecutive restores of the same identity keep the original switch timestamp
+        # instead of filling the 50-entry ring buffer and evicting older real switches.
+        if not history or history[-1][1] != target.login.identity:
+            history = [*history[-49:], [now, target.login.identity]]
         write_json(path, {"identity": target.login.identity, "at": now, "history": history})
-        try:
-            return super().switch(identifier, expected_identity=expected_identity, expected_active=expected_active)
-        except BaseException:
-            if previous is None:
-                path.unlink(missing_ok=True)
-            else:
-                write_json(path, previous)
-            raise
+        return path, previous
+
+    def _rollback_switch(self, state: object) -> None:
+        if not isinstance(state, tuple) or len(state) != 2:
+            return
+        path, previous = state
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_json(path, previous)
 
     def _history(self) -> list[list]:
         try:
@@ -251,15 +261,16 @@ def _kill_tree(process: subprocess.Popen) -> None:
                 process.kill()
 
 
-def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
+def _run_usage_command(executable: str, args: list[str], home: Path, env: dict[str, str]) -> tuple[bytes, bytes, int]:
     options = process_options() or {"start_new_session": True}
     with subprocess.Popen(
-        [executable, "-p", "/usage", "--output-format", "json"], cwd=home, env=env,
+        [executable, *args], cwd=home, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
     ) as proc:
         auth = threading.Event()
         too_large = threading.Event()
         output = bytearray()
+        stderr_head = bytearray()
 
         def drain(stream, capture: bool) -> None:
             tail = b""
@@ -270,7 +281,10 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
                     else:
                         output.extend(part)
                 else:
-                    combined = tail + part.lower()
+                    lowered = part.lower()
+                    if len(stderr_head) < 512:
+                        stderr_head.extend(lowered[:512 - len(stderr_head)])
+                    combined = tail + lowered
                     if b"authentication required" in combined:
                         auth.set()
                     tail = combined[-64:]
@@ -295,8 +309,17 @@ def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
             raise ProviderError(RELOGIN)
         if too_large.is_set():
             raise ProviderError("Antigravity usage response exceeded the size limit")
-        if proc.returncode != 0:
-            raise ProviderError("Antigravity usage command failed")
+        return bytes(output), bytes(stderr_head), proc.returncode
+
+
+def _scoped_usage(executable: str, home: Path, env: dict[str, str]) -> dict:
+    # `agy usage --json` (agy >= 1.5.22) queries quota without booting a conversation;
+    # fall back to `-p /usage` only on older CLIs that reject the subcommand.
+    output, stderr_head, code = _run_usage_command(executable, ["usage", "--json"], home, env)
+    if code != 0 and any(marker in stderr_head for marker in _UNKNOWN_SUBCOMMAND):
+        output, _, code = _run_usage_command(executable, ["-p", "/usage", "--output-format", "json"], home, env)
+    if code != 0:
+        raise ProviderError("Antigravity usage command failed")
     try:
         data = json.loads(output)
     except ValueError:
@@ -319,8 +342,24 @@ def _post(method: str, body: dict, access: str) -> dict:
     return data
 
 
-def _http_usage(login: Login) -> dict | None:
-    """agy's quota summary over HTTP with the saved access token.
+def _plan_label(assist: dict, secrets: tuple[str, ...]) -> str | None:
+    for key in ("paidTier", "currentTier"):
+        tier = assist.get(key)
+        if isinstance(tier, str):
+            raw = TIER_LABELS.get(tier.lower(), tier)
+            if label := display_text(raw, *secrets):
+                return label
+        elif isinstance(tier, dict):
+            tier_id = tier.get("id")
+            if isinstance(tier_id, str) and tier_id.lower() in TIER_LABELS:
+                return TIER_LABELS[tier_id.lower()]
+            if label := display_text(tier.get("name") or tier_id, *secrets):
+                return label
+    return None
+
+
+def _http_usage(login: Login) -> tuple[dict, str | None] | None:
+    """agy's quota summary and plan tier over HTTP with the saved access token.
 
     None when the token is missing, about to expire or refused, so the caller
     asks the agy CLI instead, which also renews the token.
@@ -336,6 +375,7 @@ def _http_usage(login: Login) -> dict | None:
         assist = _post("loadCodeAssist", {"cloudaicompanionProject": project, "metadata": {
             "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI",
             "duetProject": project}}, access)
+        plan = _plan_label(assist, login.secrets)
         project = assist.get("cloudaicompanionProject") or project
         summary = _post("retrieveUserQuotaSummary", {"project": project}, access)
     except urllib.error.HTTPError as exc:
@@ -344,26 +384,39 @@ def _http_usage(login: Login) -> dict | None:
         raise ProviderError(f"Antigravity quota request failed (HTTP {exc.code})") from None
     except (OSError, ValueError):
         raise ProviderError("Antigravity quota request failed") from None
-    return {"status": "SUCCESS", "command": {"name": "usage", "data": summary}}
+    return {"status": "SUCCESS", "command": {"name": "usage", "data": summary}}, plan
+
+
+def _is_held(store: AgyAccounts, identity: str) -> bool:
+    from .codex_policy import Policy, load_policies
+
+    try:
+        return load_policies(store.directory.parent, "agy").get(identity, Policy()).held
+    except ProviderError:
+        return False
 
 
 def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
     row = ProviderAccountQuota("agy", account.label, account.number, account.active, True,
                                login_ref=account.login.identity)
+    plan: str | None = None
     try:
-        result = _http_usage(account.login)
+        fetched = _http_usage(account.login)
     except ProviderError as exc:
         return replace(row, status="error", error=str(exc))
-    if result is not None:
+    if fetched is not None:
+        result, plan = fetched
         try:
-            return replace(row, windows=parse_agy(result))
+            return replace(row, plan=plan, windows=parse_agy(result))
         except ProviderError:
             pass  # an answer cswap cannot read: ask the agy CLI
+    if not account.active and _is_held(store, account.login.identity):
+        return replace(row, plan=plan, status="skipped", error="Account is held")
     with USAGE_SLOTS:
         try:
             available = agy_keyring.available_ram()
             if available is not None and available < MIN_RAM:
-                return replace(row, status="skipped", error="Antigravity requires 1 GiB of available RAM")
+                return replace(row, plan=plan, status="skipped", error="Antigravity requires 1 GiB of available RAM")
             executable = shutil.which("agy")
             if not executable:
                 raise ProviderError("agy CLI is not installed")
@@ -372,10 +425,9 @@ def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
                 staged = home / store.relative_auth
                 write_json(staged, account.login.data)
                 result = _scoped_usage(executable, home, store.environment(home))
-                if not account.active:
-                    store.preserve_session_login(account, staged)
-            return replace(row, windows=parse_agy(result))
+                store.preserve_session_login(account, staged)
+            return replace(row, plan=plan, windows=parse_agy(result))
         except ProviderError as exc:
-            return replace(row, status="error", error=str(exc))
+            return replace(row, plan=plan, status="error", error=str(exc))
         except (OSError, ValueError):
-            return replace(row, status="error", error="Unable to read Antigravity quota")
+            return replace(row, plan=plan, status="error", error="Unable to read Antigravity quota")

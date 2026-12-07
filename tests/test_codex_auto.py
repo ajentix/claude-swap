@@ -52,6 +52,8 @@ class TestDecide:
     def test_all_over_moves_only_for_meaningfully_more_left(self):
         assert codex_auto.decide([row("a", 99, 0, active=True), row("b", 95, 0)]).target == "b"  # 5% vs 1%
         assert codex_auto.decide([row("a", 96, 0, active=True), row("b", 95, 0)]).kind == "blocked"
+        assert codex_auto.decide([row("a", 100, 0, active=True), row("b", 99.9, 0)]).kind == "blocked"  # 0.1% vs 0%
+        assert codex_auto.decide([row("a", 100, 0, active=True), row("b", 98.5, 0)]).target == "b"  # 1.5% vs 0%
 
     def test_blocked_window_counts_as_at_limit(self):
         d = codex_auto.decide([row("a", None, 20, active=True, disabled=True), row("b", 0, 0)])
@@ -170,14 +172,77 @@ class TestAgy:
 
     def test_state_and_policy_files_are_not_saved_logins(self, tmp_path, monkeypatch):
         from claude_swap.providers import agy
+        from claude_swap.providers.codex_policy import load_families, set_families
 
         store = agy.AgyAccounts(tmp_path)
         monkeypatch.setattr(store, "read_active", lambda: None)
         set_policy(tmp_path, "someone", priority=2, provider="agy")
+        set_families(tmp_path, ("gemini",), provider="agy")
         codex_auto.record_switch(tmp_path, provider="agy")
         assert store.roster() == ([], None)
         assert load_policies(tmp_path, "agy") == {"someone": Policy(priority=2)}
         assert load_policies(tmp_path) == {}
+        assert load_families(tmp_path, "agy") == ("gemini",)
+        assert set_families(tmp_path, None, provider="agy") is None
+        assert load_families(tmp_path, "agy") is None
+
+    def test_tick_holds_instead_of_error_when_refresh_is_pending(self, tmp_path, monkeypatch):
+        from claude_swap.providers import agy, quota
+
+        class Store:
+            def __init__(self, _root):
+                pass
+
+            def roster(self):
+                return [SimpleNamespace(label="a", active=True, login=SimpleNamespace(identity="a"))], None
+
+            def hold_pin(self):
+                return None
+
+        pending = [ProviderAccountQuota("agy", "-", status="pending", error="Quota refresh already in progress")]
+        monkeypatch.setattr(quota, "collect_quota", lambda providers, *, root, refresh=False: pending)
+        monkeypatch.setattr(agy, "AgyAccounts", Store)
+        decision = codex_auto.tick(root=tmp_path, provider="agy")
+        assert decision.kind == "no-switch" and decision.source == "a"
+        assert "Quota refresh already in progress" in decision.reason
+
+    def test_tick_uses_saved_agy_families_unless_overridden(self, tmp_path, monkeypatch):
+        from claude_swap.providers import agy, quota
+        from claude_swap.providers.codex_policy import set_families
+
+        rows = [agy_row("a", 10, 100, active=True), agy_row("b", 0, 0)]
+
+        class Store:
+            def __init__(self, _root):
+                pass
+
+            def roster(self):
+                return [SimpleNamespace(label=r.account, active=r.active, login=SimpleNamespace(identity=r.account))
+                        for r in rows], None
+
+            def hold_pin(self):
+                return None
+
+        monkeypatch.setattr(quota, "collect_quota", lambda providers, *, root, refresh=False: rows)
+        monkeypatch.setattr(agy, "AgyAccounts", Store)
+        set_families(tmp_path, ("gemini",), provider="agy")
+        assert codex_auto.tick(root=tmp_path, provider="agy", dry_run=True).kind == "no-switch"
+        assert "under its lines" in codex_auto.tick(root=tmp_path, provider="agy", dry_run=True).reason
+        overridden = codex_auto.tick(root=tmp_path, provider="agy", families=("claude",), dry_run=True)
+        assert overridden.target == "b"
+
+    def test_agy_policy_cli_persists_and_resets_families(self, tmp_path, monkeypatch, capsys):
+        import json
+        from claude_swap.providers import agy, cli as pcli
+
+        monkeypatch.setattr(pcli, "home", lambda: tmp_path)
+        monkeypatch.setattr(agy.AgyAccounts, "read_active", lambda self: None)
+        assert pcli.provider_command("agy", ["policy", "--family", "gemini", "--json"], "cswap") == 0
+        assert json.loads(capsys.readouterr().out)["families"] == ["gemini"]
+        assert pcli.provider_command("agy", ["policy", "--json"], "cswap") == 0
+        assert json.loads(capsys.readouterr().out)["families"] == ["gemini"]
+        assert pcli.provider_command("agy", ["policy", "--family", "all", "--json"], "cswap") == 0
+        assert json.loads(capsys.readouterr().out)["families"] == ["gemini", "claude"]
 
     def test_tick_switches_the_agy_login(self, tmp_path, monkeypatch):
         from claude_swap.providers import agy, quota

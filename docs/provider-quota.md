@@ -78,9 +78,10 @@ cswap codex policy personal --priority 5
 cswap codex policy personal --hold
 cswap codex policy personal --release
 cswap agy policy 2 --priority 5         # agy takes the same policy commands
+cswap agy policy --family gemini        # persist default group(s) watched by cswap auto (all = both)
 ```
 
-`agy auto` takes every `codex auto` option. Antigravity reports a 5-hour and a weekly window for Gemini and for Claude and GPT; by default a window in either group at its line moves the login, and `--family` narrows that to the group you use. Each quota check starts the agy CLI once per saved login, so an account whose token has expired is not read, and nothing switches to it, while less than 1 GiB of RAM is available on Windows. A running agy session keeps its login. Restart it to use the new one.
+`agy auto` takes every `codex auto` option. Antigravity reports a 5-hour and a weekly window for Gemini and for Claude and GPT; by default a window in either group at its line moves the login, `--family` overrides that for one run, and `cswap agy policy --family` saves the default used by both `cswap auto` and `cswap agy auto`. Held inactive accounts skip the CLI fallback when their access token expires or is refused. Each CLI fallback runs `agy usage --json` (or `-p /usage` on older CLIs), so an account whose token has expired is not read, and nothing switches to it, while less than 1 GiB of RAM is available on Windows. A running agy session keeps its login. Restart it to use the new one.
 
 An agy that started on another login writes that login back to the keyring each time it refreshes its token, about once an hour. cswap remembers the agy login it last installed (`switch`, `auto`, or `s` in `cswap watch`), and while `cswap watch` or `cswap agy auto` runs it puts that login back within seconds and says so. The login that was written back keeps its refreshed token in its saved file. Signing in to an account cswap has not saved releases the pin.
 

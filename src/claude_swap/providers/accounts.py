@@ -135,6 +135,12 @@ class LocalAccounts:
                 raise ProviderError("No local login found. Sign in with the provider CLI first")
             return self._save(active, self.roster()[0], label)
 
+    def _before_switch(self, target: Account) -> object:
+        return None
+
+    def _rollback_switch(self, state: object) -> None:
+        return None
+
     def switch(self, identifier: str, *, expected_identity: str | None = None,
                expected_active: str | None = None) -> str:
         with self._lock():
@@ -145,6 +151,7 @@ class LocalAccounts:
             if expected_active is not None and (current is None or current.identity != expected_active):
                 raise ProviderError("The active login changed. List accounts and try again")
             if current and current.identity == account.login.identity:
+                self._before_switch(account)
                 return account.label
             if account.path is None:
                 raise ProviderError("The active login changed. List accounts and try again")
@@ -152,7 +159,12 @@ class LocalAccounts:
                 self._save(current, accounts)
             if self.read_active() != current:
                 raise ProviderError("The active login changed. List accounts and try again")
-            self.write_active(account.login)
+            rollback = self._before_switch(account)
+            try:
+                self.write_active(account.login)
+            except BaseException:
+                self._rollback_switch(rollback)
+                raise
             return account.label
 
     def run(self, identifier: str, args: list[str]) -> int:
@@ -179,11 +191,14 @@ class LocalAccounts:
         updated = self.parse(data)
         if updated.identity != account.login.identity:
             return
+        path = getattr(account, "path", None)
         with self._lock():
             current = self.read_active()
             if current and current.identity == updated.identity:
-                if self.provider == "codex" and current.data == account.login.data:
+                if self.provider in ("codex", "agy") and current.data == account.login.data:
                     self.write_active(updated)
+                    if self.provider == "agy" and path and read_json(path) == account.login.data:
+                        self._save(updated, [account])
                 return
-            if account.path and read_json(account.path) == account.login.data:
+            if path and read_json(path) == account.login.data:
                 self._save(updated, [account])
