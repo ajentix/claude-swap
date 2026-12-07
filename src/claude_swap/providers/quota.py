@@ -21,7 +21,12 @@ from .common import ProviderAccountQuota, ProviderError, QuotaWindow, ResetCredi
 PROVIDERS = ("claude", "agy", "codex", *CODING_ENDPOINTS)
 SWITCHERS = {"agy": AgyAccounts, "codex": CodexAccounts}
 TTL = 60
+PROVIDER_TTL = {"agy": 300}
 CLAIM_TTL = 180
+
+
+def _ttl_for(name: str, max_age: float | None) -> float:
+    return PROVIDER_TTL.get(name, TTL) if max_age is None else max_age
 
 
 def quota_payload(rows: list[ProviderAccountQuota]) -> dict:
@@ -65,7 +70,7 @@ def _matches_roster(rows: list[ProviderAccountQuota], codex_accounts) -> bool:
     return {(r.account, r.login_ref, r.active) for r in rows if r.account != "-"} == expected
 
 
-def _claim(path: Path, names: tuple[str, ...], started: float, max_age: float,
+def _claim(path: Path, names: tuple[str, ...], started: float, max_age: float | None,
            refresh: bool, refresh_login: bool, codex_accounts) -> tuple[dict, list[str]]:
     with FileLock(path.with_suffix(".lock"), timeout=2):
         data = _load_cache(path)
@@ -94,8 +99,8 @@ def _claim(path: Path, names: tuple[str, ...], started: float, max_age: float,
 
 
 def _fresh(entry: dict, name: str, rows: list[ProviderAccountQuota] | None, started: float,
-           max_age: float, refresh_login: bool, codex_accounts) -> bool:
-    if rows is None or not 0 <= started - _deadline(entry, "fetched_at") < max_age:
+           max_age: float | None, refresh_login: bool, codex_accounts) -> bool:
+    if rows is None or not 0 <= started - _deadline(entry, "fetched_at") < _ttl_for(name, max_age):
         return False
     if name == "codex":
         return (_matches_roster(rows, codex_accounts)
@@ -176,7 +181,7 @@ def _run_job(provider: str, job: Callable[[], ProviderAccountQuota]) -> Provider
 
 
 def collect_quota(providers: Iterable[str] = PROVIDERS, *, refresh: bool = False,
-                  root: Path | None = None, switcher=None, max_age: float = TTL,
+                  root: Path | None = None, switcher=None, max_age: float | None = None,
                   refresh_login: bool = True, codex_accounts=None) -> list[ProviderAccountQuota]:
     root = home() if root is None else root
     path = root / "quota_cache.json"

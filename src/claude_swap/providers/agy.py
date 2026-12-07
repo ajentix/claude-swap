@@ -37,6 +37,8 @@ PIN_NAME = ".active-pin.json"
 CLOUD_CODE = "https://daily-cloudcode-pa.googleapis.com/v1internal"
 HTTP_USER_AGENT = "antigravity/cli/1.5.20 (cswap; os_type={os}; auth_method=consumer)"
 HTTP_TIMEOUT = 20
+BACKOFF_429_S = 300.0
+BACKOFF_5XX_S = 120.0
 # The saved login itself no longer works (its refresh was refused), as Claude's "re-login needed".
 # An expired hourly access token is not this: the agy CLI renews it during the quota check.
 RELOGIN = "re-login needed: sign in to this account with agy, then run cswap agy add"
@@ -381,7 +383,20 @@ def _http_usage(login: Login) -> tuple[dict, str | None] | None:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             return None
-        raise ProviderError(f"Antigravity quota request failed (HTTP {exc.code})") from None
+        from .api import retry_at
+
+        header = exc.headers.get("Retry-After") if exc.headers else None
+        deadline = retry_at(header)
+        if deadline is None:
+            if exc.code == 429:
+                deadline = time.time() + BACKOFF_429_S
+            elif 500 <= exc.code < 600:
+                deadline = time.time() + BACKOFF_5XX_S
+        raise ProviderError(
+            f"Antigravity quota request failed (HTTP {exc.code})",
+            status_code=exc.code,
+            retry_after=deadline,
+        ) from None
     except (OSError, ValueError):
         raise ProviderError("Antigravity quota request failed") from None
     return {"status": "SUCCESS", "command": {"name": "usage", "data": summary}}, plan
@@ -403,7 +418,7 @@ def agy_quota(store: AgyAccounts, account: Account) -> ProviderAccountQuota:
     try:
         fetched = _http_usage(account.login)
     except ProviderError as exc:
-        return replace(row, status="error", error=str(exc))
+        return replace(row, status="error", error=str(exc), retry_at=exc.retry_after, http_status=exc.status_code)
     if fetched is not None:
         result, plan = fetched
         try:

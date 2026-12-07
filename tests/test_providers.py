@@ -756,3 +756,54 @@ def test_agy_scoped_usage_prefers_usage_subcommand_and_falls_back_only_when_unkn
     with pytest.raises(common.ProviderError, match="usage command failed"):
         agy._scoped_usage("agy", tmp_path, {})
     assert seen == [["usage", "--json"]]
+
+
+def test_agy_default_cache_ttl_is_300s_while_codex_stays_60s(monkeypatch, tmp_path):
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(quota.time, "time", lambda: now[0])
+
+    def jobs(provider, root, switcher):
+        calls.append(provider)
+        return [lambda: common.ProviderAccountQuota(provider, "one", windows=(common.window("5h", 80),))]
+
+    monkeypatch.setattr(quota, "_jobs", jobs)
+    quota.collect_quota(("agy", "codex"), root=tmp_path)
+    assert sorted(calls) == ["agy", "codex"]
+    calls.clear()
+    now[0] += 120.0  # past 60s default, still inside agy's 300s TTL
+    quota.collect_quota(("agy", "codex"), root=tmp_path)
+    assert calls == ["codex"]
+    calls.clear()
+    quota.collect_quota(("agy",), root=tmp_path, max_age=60)  # explicit override still wins
+    assert calls == ["agy"]
+    calls.clear()
+    now[0] += 301.0
+    quota.collect_quota(("agy",), root=tmp_path)
+    assert calls == ["agy"]
+
+
+def test_agy_http_429_and_5xx_set_retry_at_and_status(monkeypatch, tmp_path):
+    store = agy.AgyAccounts(tmp_path)
+    document = agy_document("first@example.com")
+    document["token"]["expiry"] = "2099-01-01T00:00:00Z"
+    account = SimpleNamespace(label="first@example.com", number="1", active=True, login=store.parse(document))
+
+    def fail_429_header(*_args):
+        raise HTTPError("u", 429, "limit", {"Retry-After": "90"}, None)
+
+    monkeypatch.setattr(agy, "_post", fail_429_header)
+    before = time.time()
+    row = agy.agy_quota(store, account)
+    assert row.status == "error" and row.http_status == 429
+    assert before + 85 <= (row.retry_at or 0) <= before + 100
+
+    monkeypatch.setattr(agy, "_post", lambda *_args: (_ for _ in ()).throw(HTTPError("u", 429, "limit", {}, None)))
+    before = time.time()
+    row = agy.agy_quota(store, account)
+    assert row.http_status == 429 and (row.retry_at or 0) >= before + agy.BACKOFF_429_S - 5
+
+    monkeypatch.setattr(agy, "_post", lambda *_args: (_ for _ in ()).throw(HTTPError("u", 503, "down", {}, None)))
+    before = time.time()
+    row = agy.agy_quota(store, account)
+    assert row.http_status == 503 and (row.retry_at or 0) >= before + agy.BACKOFF_5XX_S - 5
