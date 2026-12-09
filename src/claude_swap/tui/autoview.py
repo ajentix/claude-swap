@@ -192,6 +192,8 @@ class AutoScreen(Screen):
         self._settings = replace(self._settings, threshold=value)
         if self._engine is not None:
             self._engine.apply_threshold(value)
+        if self._companion is not None:
+            self._companion.threshold = value
         self.app.threshold_pct = value
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()

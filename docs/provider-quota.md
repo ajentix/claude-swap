@@ -44,20 +44,39 @@ Protocol references include [OpenAI Codex's reset client](https://github.com/ope
 
 ## Local accounts
 
-After signing in with the provider CLI, save the login. Repeat after signing in to another account.
+After signing in with the provider CLI, save the login. Repeat after signing in to another account, or sign in directly inside an isolated scratch profile with `login`.
 
 ```sh
-cswap agy add
-cswap codex add personal
-cswap agy list --refresh
-cswap codex list
-cswap agy switch 2 --json
-cswap codex switch personal
-cswap agy run 1 -- --version
-cswap codex run personal -- --version
+cswap agy add [--alias main]
+cswap agy login [--alias work]
+cswap codex add [personal] [--alias work]
+cswap codex login [personal] [--device-auth] [--alias work]
+cswap agy list [--refresh] [--usable-first] [--no-quota] [--json]
+cswap agy status [--refresh] [--json]
+cswap agy switch [account] [--strategy best|next-available] [--family gemini|claude] [--force] [--json]
+cswap agy remove <account> [--yes] [--json]
+cswap agy disable <account>
+cswap agy enable <account>
+cswap agy alias [account] [name | --unset]
+cswap agy priority [account] [tier | --unset]
+cswap agy threshold [account] [pct | --unset]
+cswap agy swap <a> <b>
+cswap agy move <a> <slot>
+cswap agy plan [account|*] [name | --unset]
+cswap agy map [account] [path]
+cswap agy unmap [path]
+cswap agy run [account] -- --version
+cswap agy sessions [--json]
+cswap agy pin [--set <account> | --check | --release] [--json]
+cswap agy doctor [--live] [--json]
+cswap agy export <path|-> [--account <account>]
+cswap agy import <path|-> [--force] [--json]
+cswap agy purge [--yes] [--json]
 ```
 
-Antigravity uses Credential Manager on Windows and Keychain on macOS. Saved logins live in `~/.cswap/agy/`. Accounts under `~/.nova/agy/` are also discovered. Antigravity quota is read over HTTP from the endpoint agy's `/usage` uses, with each login's saved access token. When that token has expired or is refused, cswap asks the agy CLI once in an isolated temporary home, which also renews the token, so the CLI starts about once an hour per account. Those CLI checks run at most two at a time, and on Windows one is skipped below 1 GiB of available RAM.
+Every `agy` command (except `sessions` and `pin`) works identically under `cswap codex ...`, and top-level account commands also accept `--provider agy|codex` (for example `cswap remove 4 --provider agy --yes`). Aliases `ls=list`, `rm=remove`, and `antigravity=agy` are supported.
+
+Antigravity uses Credential Manager on Windows and Keychain on macOS. Saved logins live in `~/.cswap/agy/`. Accounts under `~/.nova/agy/` are also discovered, and `cswap agy remove` removes matching backups from both locations together with the account's alias, policy, directory mappings, plan override, and active pin. Antigravity quota is read over HTTP from the endpoint agy's `/usage` uses, with each login's saved access token. When that token has expired or is refused, cswap asks the agy CLI once in an isolated temporary home, which also renews the token, so the CLI starts about once an hour per account. Those CLI checks run at most two at a time, and on Windows one is skipped below 1 GiB of available RAM.
 
 Codex uses the direct CLI login in `~/.codex/auth.json` and saves profiles in `~/.cswap/codex/`. Use file-based Codex authentication for this workflow. ChatGPT OAuth logins have subscription quota. API-key logins can be saved and switched and show quota as unavailable.
 
@@ -98,9 +117,9 @@ cswap codex autoreset            # one check now
 
 The policy is off until `--on`. When on, `cswap watch` (after each new Codex reading) and `cswap auto` (every pass) redeem one credit when the active login is blocked by its 5-hour or weekly limit, no other saved login has quota left, and the block would last more than 15 minutes. A block is paid once at most: a later reading that still shows it, another process or another check does not pay again, and an outcome left unknown is retried with the same request. A named model's own limit does not count. Each attempt is a line in `~/.cswap/codex/auto-resets.jsonl`, and the watch and the `cswap auto` log show it once. A credit resets the ChatGPT account, so every machine signed in to it is unblocked.
 
-An account on hold is excluded from automatic selection and can still be selected manually. Higher priority wins among accounts eligible under the threshold and improvement rules. Ties use remaining quota. Defaults are priority 0 and no hold. Policy follows the login when its label or slot changes. Dry-run shows each account's status, priority, headroom, and the selected account. A five-minute cooldown follows each automatic switch.
+An account on hold is excluded from automatic selection and can still be selected manually. Higher priority wins among accounts eligible under the threshold and improvement rules. Ties use remaining quota. Per-account thresholds (`cswap agy threshold <account> <pct>` or `cswap agy policy <account> --threshold <pct>`) override the global threshold for that login. Defaults are priority 0, no hold, and the global threshold. Policy, aliases, slot order, and directory mappings follow the login when its label or slot changes. Dry-run shows each account's status, priority, headroom, and the selected account. A five-minute cooldown follows each automatic switch.
 
-`switch` saves the outgoing login before installing the selected one. `run` launches the CLI with a temporary profile and passes it the arguments after `--`. The user chooses the CLI action executed by `run`. Stashed files contain credentials and should be kept private. In the Textual quota screen, use `r` to refresh, arrows and Enter to switch, or the displayed number keys for the first nine inactive switchable accounts.
+`switch` saves the outgoing login before installing the selected one (unless `--force` is passed). Bare `switch` rotates to the next eligible saved login, and `--strategy best` or `--strategy next-available` picks by remaining quota. `run` launches the CLI with a temporary profile and passes it the arguments after `--`; omitting the account uses the current directory's mapping from `map`. Stashed files contain credentials and should be kept private. In the Textual quota screen (`p`), use `r` to refresh, arrows and Enter to switch, `d` to hold or release, `Delete`/`D` to remove a saved login, `a` to save the active login, `x` for reset credits, or the displayed number keys for the first nine inactive switchable accounts.
 
 ## Coding plans
 

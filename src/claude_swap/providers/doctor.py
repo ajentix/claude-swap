@@ -1,5 +1,3 @@
-"""Account and subscription diagnostics without exposing credentials."""
-
 from __future__ import annotations
 
 import shutil
@@ -11,6 +9,7 @@ from pathlib import Path
 from claude_swap import oauth
 
 from .api import CODING_ENDPOINTS, _credential, coding_plan_config
+from .codex_policy import Policy, load_policies
 from .common import ProviderError, display_text, home, jwt_claims, object_dict, timestamp
 from .quota import PROVIDERS, SWITCHERS, collect_quota
 
@@ -33,8 +32,10 @@ _SIGN_IN = {
     "claude": "claude /login, then cswap add",
     "agy": "agy, then cswap agy add",
     "codex": "codex login, then cswap codex add",
-    **{name: f"Configure {settings[1][0]} or sign in with the provider"
-       for name, settings in CODING_ENDPOINTS.items()},
+    **{
+        name: f"Configure {settings[1][0]} or sign in with the provider"
+        for name, settings in CODING_ENDPOINTS.items()
+    },
 }
 
 
@@ -58,15 +59,28 @@ def _claude_checks() -> list[Check]:
         if oauth.is_setup_token(blob):
             status = "quota-unavailable"
         label = display_text(email, credentials, token, refresh if isinstance(refresh, str) else None) or "account"
-        rows.append(Check("claude", label, "Claude Code login" if active else "cswap saved login",
-                          status, str(number), active, expires,
-                          action=_SIGN_IN["claude"] if status != "configured" else None))
+        rows.append(
+            Check(
+                "claude",
+                label,
+                "Claude Code login" if active else "cswap saved login",
+                status,
+                str(number),
+                active,
+                expires,
+                action=_SIGN_IN["claude"] if status != "configured" else None,
+            )
+        )
     return rows
 
 
 def _native_checks(provider: str, root: Path) -> list[Check]:
     store = SWITCHERS[provider](root)
     accounts, error = store.roster()
+    try:
+        policies = load_policies(root, provider)
+    except ProviderError:
+        policies = {}
     rows = []
     for account in accounts:
         data = account.login.data
@@ -80,9 +94,40 @@ def _native_checks(provider: str, root: Path) -> list[Check]:
             status = _local_status(expires)
             active_source = "Antigravity native login"
         legacy = account.path and account.path.parent != store.directory
-        source = active_source if account.active else "Legacy stash" if legacy else "cswap saved login"
-        rows.append(Check(provider, account.label, source, status, account.number,
-                          account.active, expires, action=_SIGN_IN[provider] if status != "configured" else None))
+        if account.active and account.path is None:
+            source = f"{active_source} (unsaved)"
+        elif account.active:
+            source = active_source
+        elif legacy:
+            source = "Legacy stash"
+        else:
+            source = "cswap saved login"
+        policy = policies.get(account.login.identity, Policy())
+        notes = []
+        if account.alias:
+            notes.append(f"alias {account.alias}")
+        if policy.held:
+            notes.append("held")
+        if policy.priority:
+            notes.append(f"priority {policy.priority}")
+        if policy.threshold is not None:
+            notes.append(f"threshold {policy.threshold:g}%")
+        action = _SIGN_IN[provider] if status != "configured" else (
+            f"cswap {provider} add" if account.path is None else None
+        )
+        rows.append(
+            Check(
+                provider,
+                account.label,
+                source,
+                status,
+                account.number,
+                account.active,
+                expires,
+                action=action,
+                detail=", ".join(notes) if notes else None,
+            )
+        )
     if error:
         rows.append(Check(provider, "-", "local login store", "error", action=_SIGN_IN[provider], detail=error))
     if not shutil.which(provider):
@@ -96,9 +141,15 @@ def _coding_checks(provider: str, root: Path) -> list[Check]:
     for label, fields in sorted(settings.items()):
         key = _credential(fields, "api_key")
         session = _credential(fields, "session")
-        rows.append(Check(provider, display_text(label, key, session) or "account", source or "-",
-                          "configured" if key else "missing-key",
-                          action=None if key else _SIGN_IN[provider]))
+        rows.append(
+            Check(
+                provider,
+                display_text(label, key, session) or "account",
+                source or "-",
+                "configured" if key else "missing-key",
+                action=None if key else _SIGN_IN[provider],
+            )
+        )
     return rows
 
 
@@ -130,33 +181,44 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
         action = row.action
         if reading.http_status in {401, 403}:
             action = _SIGN_IN[row.provider] if reading.http_status == 401 else "Verify subscription access for this login"
-        checked.append(replace(row, quota_status=reading.status, detail=reading.error, action=action))
+        detail = reading.error or row.detail
+        checked.append(replace(row, quota_status=reading.status, detail=detail, action=action))
     return checked
+
+
+def print_doctor_rows(rows: list[Check], json_output: bool) -> None:
+    import json
+
+    if json_output:
+        print(json.dumps({"schemaVersion": 1, "accounts": [asdict(row) for row in rows]}))
+        return
+    from claude_swap import printer
+
+    for row in rows:
+        prefix = "*" if row.active else " "
+        slot = f"{row.number} " if row.number else ""
+        head = f"{prefix} [{row.provider}] {slot}{row.account}"
+        print(printer.bolded(head) if row.active else head)
+        parts = [f"source: {row.source}", f"login: {row.status}"]
+        if row.expires_at:
+            parts.append(f"expires: {row.expires_at}")
+        if row.quota_status:
+            parts.append(f"quota: {row.quota_status}")
+        if row.detail:
+            parts.append(row.detail)
+        print("    " + "  ·  ".join(parts))
+        if row.action:
+            print(f"    {printer.muted('action:')} {row.action}")
 
 
 def doctor_command(argv: list[str], prog: str) -> int:
     import argparse
-    import json
 
-    from rich.console import Console
-    from rich.table import Table
-    from rich.text import Text
-
-    parser = argparse.ArgumentParser(prog=f"{prog} doctor")
+    parser = argparse.ArgumentParser(prog=f"{prog} doctor", description="Diagnose provider logins and quota access")
     parser.add_argument("--provider", action="append", choices=PROVIDERS)
     parser.add_argument("--live", action="store_true", help="Check subscription access using usage endpoints")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     rows = diagnose(args.provider or PROVIDERS, live=args.live)
-    if args.json:
-        print(json.dumps({"schemaVersion": 1, "accounts": [asdict(row) for row in rows]}))
-    else:
-        table = Table(box=None)
-        for column in ("Provider", "Account", "Source", "Login", "Expires (UTC)", "Quota", "Action"):
-            table.add_column(column, overflow="fold")
-        for row in rows:
-            account = " ".join(filter(None, ("*" if row.active else None, row.number, row.account)))
-            table.add_row(*map(Text, (row.provider, account, row.source, row.status, row.expires_at or "-",
-                                      row.detail or row.quota_status or "-", row.action or "-")))
-        Console().print(table)
+    print_doctor_rows(rows, args.json)
     return 0

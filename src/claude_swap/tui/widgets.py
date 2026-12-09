@@ -755,12 +755,16 @@ def _plan_text(plan: str) -> str:
 
 
 def ext_header_bits(acc: "ExternalAccount", prefix: str, *, palette: Palette = Palette.DARK) -> Text:
-    """The header segments a product adds, in the Claude header's order and
-    wording: ``● Codex active``, ``· Codex Plus``, then any note."""
     product = acc.product or prefix or acc.source
     text = Text()
     if acc.active:
         text.append(f"   ● {product} active", style=f"bold {palette.accent}")
+    if acc.held:
+        text.append("   (held)", style=palette.muted)
+    if acc.priority:
+        text.append(f"   p:{acc.priority}", style=palette.muted)
+    if acc.threshold is not None:
+        text.append(f"   th {acc.threshold:g}%", style=palette.muted)
     if acc.plan:
         plan = _plan_text(acc.plan)
         named = plan if plan.casefold().startswith(product.casefold()) else f"{product} {plan}"
@@ -784,8 +788,16 @@ def reading_status(fetched_at: float | None, error: str, *, product: str = "",
 
 def external_card_text(acc: "ExternalAccount", width: int, *, prefix: str = "", label_w: int | None = None,
                        palette: Palette = Palette.DARK) -> Text:
-    text = Text("    ")
-    text.append(acc.account, style=palette.foreground)
+    text = Text()
+    if acc.number:
+        text.append(f"{acc.number:>2}  ", style=f"bold {palette.foreground}")
+    else:
+        text.append("    ")
+    if acc.alias:
+        text.append(acc.alias, style=f"bold {palette.accent}")
+        text.append(f" ({acc.account})", style=palette.foreground)
+    else:
+        text.append(acc.account, style=palette.foreground)
     text.append(ext_header_bits(acc, prefix, palette=palette))
     text.append(ext_rows(acc, prefix, width, label_w or ext_label_width(acc, prefix), palette=palette))
     return text

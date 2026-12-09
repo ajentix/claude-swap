@@ -1942,11 +1942,80 @@ def _menubar_service(args) -> int:
     return 0
 
 
+def _extract_provider_route(argv: list[str]) -> tuple[str | None, list[str]]:
+    if not argv or argv[0] in {"quota", "doctor", "reset", "plan"}:
+        return None, argv
+    if argv[0] in {"agy", "antigravity", "codex"}:
+        provider = "agy" if argv[0] == "antigravity" else argv[0]
+        return provider, argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    head, tail = argv[:split], argv[split:]
+    provider: str | None = None
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(head):
+        token = head[idx]
+        if token == "--provider":
+            if idx + 1 >= len(head):
+                error("Error: --provider requires a value (claude, agy, codex)")
+                sys.exit(2)
+            provider = head[idx + 1]
+            idx += 2
+            continue
+        if token.startswith("--provider="):
+            provider = token.split("=", 1)[1]
+            idx += 1
+            continue
+        cleaned.append(token)
+        idx += 1
+    if provider is None:
+        return None, argv
+    normalized = "agy" if provider == "antigravity" else provider
+    if normalized == "claude":
+        return None, [*cleaned, *tail]
+    if normalized not in {"agy", "codex"}:
+        error(f"Error: unsupported --provider {provider!r} (choose from claude, agy, codex)")
+        sys.exit(2)
+    return normalized, [*cleaned, *tail]
+
+
+def _hint_other_provider(identifier: str, verb: str) -> None:
+    if not identifier or identifier.isdigit():
+        return
+    from claude_swap.providers.common import home
+    from claude_swap.providers.quota import SWITCHERS
+
+    lowered = identifier.strip().casefold()
+    for name, cls in SWITCHERS.items():
+        try:
+            saved = cls(home()).saved_roster()
+        except Exception:
+            continue
+        if any(
+            acc.label.casefold() == lowered or (acc.alias and acc.alias.casefold() == lowered)
+            for acc in saved
+        ):
+            print(
+                muted(f"Hint: '{identifier}' is a saved {name} account — run: {_prog_name()} {name} {verb} {identifier}"),
+                file=sys.stderr,
+            )
+            return
+
+
 def main() -> None:
-    """Main entry point for the CLI."""
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    try:
+        from claude_swap.appearance import cli_should_probe, cli_theme
+
+        skip_probe = bool(argv and any(tok in {"run", "login"} for tok in argv[:2]))
+        probe = False if skip_probe else cli_should_probe(argv, colors_enabled=printer.colors_enabled())
+        name = cli_theme(load_ui_settings(paths.get_backup_root()).theme, colors=probe)
+        printer.set_theme(name)
+    except Exception:
+        pass
+
     if argv and argv[0] == "doctor":
         from claude_swap.providers.doctor import doctor_command
 
@@ -1955,26 +2024,20 @@ def main() -> None:
         from claude_swap.external import plan_command
 
         sys.exit(plan_command(argv[1:], _prog_name()))
-    if argv and argv[0] in {"quota", "reset", "agy", "codex"}:
-        from claude_swap.providers.cli import provider_command, quota_command, reset_command
+    if argv and argv[0] in {"quota", "reset"}:
+        from claude_swap.providers.cli import quota_command, reset_command
 
         if argv[0] == "quota":
             quota_command(argv[1:], _prog_name())
-        elif argv[0] == "reset":
-            sys.exit(reset_command(argv[1:], _prog_name()))
         else:
-            sys.exit(provider_command(argv[0], argv[1:], _prog_name()))
+            sys.exit(reset_command(argv[1:], _prog_name()))
         return
-    try:
-        from claude_swap.appearance import cli_should_probe, cli_theme
-        # `run` execs a child that takes over the terminal, and `--json`
-        # must stay machine-readable — never probe (and emit the OSC query)
-        # in either case.
-        probe = cli_should_probe(argv, colors_enabled=printer.colors_enabled())
-        name = cli_theme(load_ui_settings(paths.get_backup_root()).theme, colors=probe)
-        printer.set_theme(name)
-    except Exception:
-        pass  # theme is cosmetic; never block the CLI on it
+    routed_provider, routed_argv = _extract_provider_route(argv)
+    if routed_provider is not None:
+        from claude_swap.providers.cli import provider_command
+
+        sys.exit(provider_command(routed_provider, routed_argv, _prog_name()))
+    argv = routed_argv
 
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
     if argv and argv[0] == "run":
@@ -2042,8 +2105,9 @@ Commands:
   %(prog)s doctor                     diagnose provider logins and quota access
   %(prog)s plan <source> <account> <name>  name a plan the provider does not report
   %(prog)s reset <provider> <account> use one subscription reset credit
-  %(prog)s agy <command>              manage Antigravity logins
-  %(prog)s codex <command>            manage direct Codex logins
+  %(prog)s agy <command>              manage Antigravity logins (list, status, switch, add, login, remove, disable, enable, alias, priority, threshold, policy, swap, move, plan, map, unmap, run, auto, sessions, pin, doctor, export, import, purge)
+  %(prog)s codex <command>            manage Codex logins (same commands + autoreset)
+  %(prog)s <cmd> --provider agy|codex run any account command against Antigravity or Codex
   %(prog)s list                       list managed accounts
   %(prog)s status                     show current account
   %(prog)s switch                     rotate to the next account
@@ -2643,12 +2707,22 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 sys.exit(_menubar_foreground(switcher, service_pid, worker=worker))
             sys.exit(_menubar_start(args))
     except ClaudeSwitchError as e:
-        # In JSON mode keep stdout pure JSON: emit the structured error envelope
-        # there (exit 1) instead of a red stderr line.
         if args.json:
             print(json.dumps(error_envelope(e), indent=2))
         else:
             error(f"Error: {e}")
+            from claude_swap.exceptions import AccountNotFoundError
+
+            if isinstance(e, AccountNotFoundError):
+                for target_val, verb in (
+                    (args.remove_account, "remove"),
+                    (args.disable_account, "disable"),
+                    (args.enable_account, "enable"),
+                    (args.switch_to, "switch"),
+                ):
+                    if target_val:
+                        _hint_other_provider(target_val, verb)
+                        break
         sys.exit(1)
     except KeyboardInterrupt:
         # Route the cancellation note to stderr in JSON mode so stdout stays

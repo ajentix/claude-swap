@@ -1,9 +1,11 @@
-"""Direct Codex CLI logins and ChatGPT subscription usage."""
-
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import tempfile
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -14,33 +16,37 @@ from urllib.request import ProxyHandler, Request, build_opener
 from claude_swap.exceptions import LockError
 from claude_swap.locking import FileLock
 
-from .accounts import Account, LocalAccounts, Login
+from .accounts import Account, AddResult, LocalAccounts, Login, RemoveResult
 from .api import NoRedirect, get_usage
+from .codex_auto import LEGACY_STATE_NAME
 from .common import (
-    ProviderAccountQuota, ProviderError, child_environment, display_text, email_label,
-    home, jwt_claims, object_dict, objects, read_json, window, write_json,
+    ProviderAccountQuota,
+    ProviderError,
+    child_environment,
+    display_text,
+    email_label,
+    home,
+    jwt_claims,
+    object_dict,
+    objects,
+    read_json,
+    window,
+    write_json,
 )
-from .codex_auto import LEGACY_STATE_NAME, STATE_NAME
 from .reset_credits import CODEX_CREDITS_URL, codex_reset_inventory
 
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-# The reset-credit detail call wants the headers the Codex desktop app sends
-# (openai/codex, CodexBar, OpenUsage).
 CREDIT_HEADERS = {"OpenAI-Beta": "codex-1", "originator": "Codex Desktop"}
 
-# Token refresh, as the Codex CLI does it (openai/codex codex-rs/login): a JSON
-# POST with its public client id; tokens rotate, so a refresh token works once.
 REFRESH_URL = "https://auth.openai.com/oauth/token"
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-REFRESH_AFTER_S = 8 * 86400  # the CLI's TOKEN_REFRESH_INTERVAL
+REFRESH_AFTER_S = 8 * 86400
 EXPIRY_SKEW_S = 300
 RELOGIN_CODES = {"refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated", "invalid_grant"}
 RELOGIN = "Codex login expired. Sign in with codex, then run cswap codex add"
 
 
 def window_label(seconds: object, default: str) -> str:
-    """A window's name from its length: 18000 -> "5h", 604800 -> "7d",
-    2592000 -> "30d" (Free plans); the slot's default only when no length came."""
     if type(seconds) is not int or seconds <= 0:
         return default
     if seconds % 86400 == 0:
@@ -63,8 +69,10 @@ class CodexAccounts(LocalAccounts):
         tokens = object_dict(data.get("tokens"))
         key = data.get("OPENAI_API_KEY")
         access = tokens.get("access_token")
-        secrets = tuple(s for s in (access, tokens.get("refresh_token"), tokens.get("id_token"), key)
-                        if isinstance(s, str) and s)
+        secrets = tuple(
+            s for s in (access, tokens.get("refresh_token"), tokens.get("id_token"), key)
+            if isinstance(s, str) and s
+        )
         if data.get("auth_mode") in (None, "chatgpt") and isinstance(access, str) and access:
             id_claims = jwt_claims(tokens.get("id_token"))
             access_claims = jwt_claims(access)
@@ -92,13 +100,11 @@ class CodexAccounts(LocalAccounts):
     def stash_paths(self) -> list[Path]:
         paths = []
         for path in super().stash_paths():
-            if path.name.casefold() in {STATE_NAME, ".account-policy.json", ".auto-reset.json"}:
-                continue
             if path.name.casefold() == LEGACY_STATE_NAME:
                 try:
                     data = read_json(path)
                 except (OSError, ValueError):
-                    pass  # Let the roster report an unreadable file.
+                    pass
                 else:
                     if data and set(data) == {"switched_at"}:
                         continue
@@ -110,25 +116,72 @@ class CodexAccounts(LocalAccounts):
         env.update(CODEX_HOME=str(profile), HOME=str(Path.home()), USERPROFILE=str(Path.home()))
         return env
 
-    def run(self, identifier: str, args: list[str]) -> int:
-        account, _ = self._resolve(identifier)
+    def _login_gate(self, account: Account) -> FileLock:
+        return FileLock(self.directory / f".login-{account.login.identity}.lock")
+
+    def run(self, identifier: str | None, args: list[str]) -> int:
+        if identifier is None:
+            account = self.account_for_directory(os.getcwd())
+            if account is None:
+                raise ProviderError(
+                    f"No codex account mapped for {os.getcwd()}. "
+                    "Pass an account or run: cswap codex map <account>"
+                )
+        else:
+            account, _ = self._resolve(identifier)
         with self._login_gate(account):
             selected, _ = self._resolve(account.label)
             if selected.login.identity != account.login.identity:
                 raise ProviderError("The selected login changed. List accounts and try again")
             return self._run_account(selected, ["-c", 'cli_auth_credentials_store="file"', *args])
 
-    def _login_gate(self, account: Account) -> FileLock:
-        return FileLock(self.directory / f".login-{account.login.identity}.lock")
-
-    def switch(self, identifier: str, *, expected_identity: str | None = None,
-               expected_active: str | None = None) -> str:
+    def switch(
+        self,
+        identifier: str,
+        *,
+        expected_identity: str | None = None,
+        expected_active: str | None = None,
+        force: bool = False,
+    ) -> str:
         account, _ = self._resolve(identifier)
         if expected_identity is not None and expected_identity != account.login.identity:
             raise ProviderError("The selected login changed. List accounts and try again")
         with self._login_gate(account):
-            return super().switch(account.label, expected_identity=account.login.identity,
-                                  expected_active=expected_active)
+            return super().switch(
+                account.label,
+                expected_identity=account.login.identity,
+                expected_active=expected_active,
+                force=force,
+            )
+
+    def remove(self, identifier: str) -> RemoveResult:
+        account, _ = self._resolve(identifier)
+        with self._login_gate(account):
+            return super().remove(account.label)
+
+    def login(
+        self,
+        *,
+        name: str | None = None,
+        alias: str | None = None,
+        extra_args: list[str] | tuple[str, ...] = (),
+    ) -> AddResult:
+        executable = shutil.which(self.command)
+        if not executable:
+            raise ProviderError(f"{self.command} CLI is not installed")
+        with tempfile.TemporaryDirectory(prefix="cswap-codex-login-") as tmp:
+            profile = Path(tmp)
+            staged = profile / self.relative_auth
+            result = subprocess.run(
+                [executable, "-c", 'cli_auth_credentials_store="file"', "login", *extra_args],
+                env=self.environment(profile),
+            )
+            if result.returncode != 0:
+                raise ProviderError(f"codex login exited with status {result.returncode}")
+            data = read_json(staged)
+            if data is None:
+                raise ProviderError("No Codex login was written during sign-in")
+            return self._save_login_data(data, label=name, alias=alias)
 
 
 def parse_codex(data: dict, secrets: tuple[str, ...]) -> tuple:
@@ -139,8 +192,6 @@ def parse_codex(data: dict, secrets: tuple[str, ...]) -> tuple:
             limits.append((f"{name} ", object_dict(item.get("rate_limit"))))
     windows = []
     for prefix, limit in limits:
-        # allowed/limit_reached cover the whole limit: the full window shows it at 100%,
-        # the other keeps its figure. Only a block no window explains marks them all.
         blocked = limit.get("allowed") is False or limit.get("limit_reached") is True
         entries = []
         for key, default in (("primary_window", "5h"), ("secondary_window", "7d")):
@@ -157,12 +208,14 @@ def parse_codex(data: dict, secrets: tuple[str, ...]) -> tuple:
             windows.append(window(name, used, reset, offset=100, scale=-1, disabled=blocked and not full))
         if blocked and not prefix and not entries:
             windows.append(window("Codex", None, disabled=True))
-    # Team/Enterprise: a monthly credit pool instead of (or beside) the windows.
-    spend = object_dict(object_dict(data.get("spend_control")).get("individual_limit")) \
+    spend = (
+        object_dict(object_dict(data.get("spend_control")).get("individual_limit"))
         or object_dict(data.get("individual_limit"))
+    )
     if spend.get("remaining_percent") is not None:
-        windows.append(window("credits", spend.get("remaining_percent"),
-                              spend.get("resets_at", spend.get("reset_at"))))
+        windows.append(
+            window("credits", spend.get("remaining_percent"), spend.get("resets_at", spend.get("reset_at")))
+        )
     return tuple(windows), display_text(data.get("plan_type"), *secrets)
 
 
@@ -196,8 +249,11 @@ def _refresh_due(data: dict, now: float) -> bool:
 
 def _post_refresh(refresh_token: str) -> dict:
     body = json.dumps({"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": refresh_token}).encode()
-    request = Request(REFRESH_URL, data=body, headers={
-        "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "claude-swap"})
+    request = Request(
+        REFRESH_URL,
+        data=body,
+        headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "claude-swap"},
+    )
     try:
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=45) as response:
             data = json.loads(response.read(1_048_576))
@@ -219,19 +275,15 @@ def _post_refresh(refresh_token: str) -> dict:
     return data
 
 
-def refresh_saved(account: Account, store: "CodexAccounts") -> Account:
-    """Refresh a saved, inactive login and write it back to its own file.
-
-    Never the live ~/.codex login: a running Codex CLI owns that one, and a
-    second refresh would burn its single-use refresh token. The file is reread
-    under the store lock and only written if it still holds the token we used.
-    """
+def refresh_saved(account: Account, store: CodexAccounts) -> Account:
     if account.active or account.path is None:
         return account
     with store._login_gate(account):
         accounts, error = store.roster()
-        current = next((row for row in accounts if row.login.identity == account.login.identity
-                        and row.path == account.path), None)
+        current = next(
+            (row for row in accounts if row.login.identity == account.login.identity and row.path == account.path),
+            None,
+        )
         if current is None:
             raise ProviderError("The saved Codex login changed. List accounts and try again")
         if error and store._current()[1]:
@@ -272,23 +324,41 @@ def _stable_identity(tokens: dict) -> str | None:
     profile = object_dict(access_claims.get("https://api.openai.com/profile"))
     auth = object_dict(access_claims.get("https://api.openai.com/auth"))
     account_id = tokens.get("account_id") or auth.get("chatgpt_account_id")
-    principal = (id_claims.get("sub") or auth.get("chatgpt_user_id")
-                 or email_label(id_claims.get("email")) or email_label(profile.get("email"))
-                 or access_claims.get("sub"))
+    principal = (
+        id_claims.get("sub")
+        or auth.get("chatgpt_user_id")
+        or email_label(id_claims.get("email"))
+        or email_label(profile.get("email"))
+        or access_claims.get("sub")
+    )
     if isinstance(account_id, str) and account_id and isinstance(principal, str) and principal:
         return f"{account_id}:{principal}"
     return None
 
 
-def codex_quota(account: Account, store: "CodexAccounts | None" = None, *,
-                refresh_login: bool = True) -> ProviderAccountQuota:
-    row = ProviderAccountQuota("codex", account.label, account.number, account.active, True,
-                               login_ref=account.login.identity)
+def codex_quota(
+    account: Account,
+    store: CodexAccounts | None = None,
+    *,
+    refresh_login: bool = True,
+) -> ProviderAccountQuota:
+    row = ProviderAccountQuota(
+        "codex",
+        account.label,
+        account.number,
+        account.active,
+        True,
+        login_ref=account.login.identity,
+    )
     store = store or CodexAccounts(home())
     try:
-        if (refresh_login and not account.active and account.path is not None
-                and object_dict(account.login.data.get("tokens"))
-                and _refresh_due(account.login.data, time.time())):
+        if (
+            refresh_login
+            and not account.active
+            and account.path is not None
+            and object_dict(account.login.data.get("tokens"))
+            and _refresh_due(account.login.data, time.time())
+        ):
             account = refresh_saved(account, store)
         _, headers = codex_oauth(account)
     except LockError:
@@ -299,10 +369,14 @@ def codex_quota(account: Account, store: "CodexAccounts | None" = None, *,
         try:
             raw = get_usage(USAGE_URL, headers)
         except ProviderError as exc:
-            if (not refresh_login or (exc.status_code != 401 and not str(exc).startswith("HTTP 401"))
-                    or account.active or account.path is None):
+            if (
+                not refresh_login
+                or (exc.status_code != 401 and not str(exc).startswith("HTTP 401"))
+                or account.active
+                or account.path is None
+            ):
                 raise
-            account = refresh_saved(account, store)  # one retry with a fresh token
+            account = refresh_saved(account, store)
             _, headers = codex_oauth(account)
             raw = get_usage(USAGE_URL, headers)
         windows, plan = parse_codex(raw, account.login.secrets)
@@ -310,7 +384,9 @@ def codex_quota(account: Account, store: "CodexAccounts | None" = None, *,
         deferred_until = None
         if credits and credits.available_count and credits.next_expiry is None:
             try:
-                details, _ = codex_reset_inventory(get_usage(CODEX_CREDITS_URL, {**headers, **CREDIT_HEADERS}, timeout=10))
+                details, _ = codex_reset_inventory(
+                    get_usage(CODEX_CREDITS_URL, {**headers, **CREDIT_HEADERS}, timeout=10)
+                )
                 credits = details or credits
             except ProviderError as exc:
                 deferred_until = exc.retry_after

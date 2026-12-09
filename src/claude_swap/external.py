@@ -1,40 +1,7 @@
-"""Other accounts on the watch screen, drawn like the Claude accounts.
-
-Built in, with no configuration: Antigravity and Codex logins (the ones
-``cswap agy``/``cswap codex`` manage, see ``providers/``) and the Kimi Coding,
-z.ai and OpenCode Go coding plans whose keys ``providers/api.py`` can find.
-Providers with nothing configured stay hidden.
-
-``<backup root>/external.toml`` (``~/.claude-swap-backup/external.toml`` on
-Windows/macOS) can replace a built-in source by name, turn one off, or add a
-source backed by your own commands::
-
-    [[source]]
-    name = "codex"
-    enabled = false
-
-    [[source]]
-    name = "plans"                 # replaces the built-in coding plans
-    title = "Coding plans"
-    list = ["python", "/path/to/plan_usage.py"]
-    switch = ["python", "/path/to/switch.py", "{account}"]   # optional
-    every = 120     # seconds between runs (default 120)
-    timeout = 120   # seconds before a run is abandoned (default 120)
-
-``list`` prints a JSON array, one object per account::
-
-    {"account": "me@example.com", "product": "Kimi", "active": true, "plan": "pro", "note": "", "error": "",
-     "windows": [{"name": "Kimi 5h", "used_pct": 18.0, "resets_at": "2026-11-19T08:13:00Z", "note": ""}]}
-
-``used_pct`` is the share used (null: no figure, ``note`` says why);
-``resets_at`` is an ISO time or epoch seconds, drawn like a Claude reset.
-Secrets stay with the commands: cswap only sees the usage they print.
-"""
-
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import math
 import os
 import subprocess
@@ -52,7 +19,7 @@ from claude_swap.paths import get_backup_root
 
 CONFIG_NAME = "external.toml"
 STORE_NAME = "external_store.json"
-PLANS_NAME = "external_plans.json"  # plan names you set by hand: cswap plan
+PLANS_NAME = "external_plans.json"
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
@@ -60,9 +27,9 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 class ExternalWindow:
     name: str
     used_pct: float | None
-    resets_at: str | None = None  # ISO UTC; drawn as "resets 2h 13m · 20:39"
+    resets_at: str | None = None
     note: str = ""
-    resets: str | None = None  # a preformatted reset text, when no resets_at was given
+    resets: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,8 +43,13 @@ class ExternalAccount:
     windows: tuple[ExternalWindow, ...] = ()
     switchable: bool = False
     fetched_at: float | None = None
-    product: str = ""  # header name ("Codex", "GLM"); default: the source label
-    reset_credits: dict | None = None  # {"available": n, "next_expiry": iso}, when the product has them
+    product: str = ""
+    reset_credits: dict | None = None
+    number: str = ""
+    alias: str = ""
+    held: bool = False
+    priority: int = 0
+    threshold: float | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -94,18 +66,14 @@ class Source:
     switch_cmd: tuple[str, ...] = ()
     every: float = 120.0
     timeout: float = 120.0
-    providers: tuple[str, ...] = ()  # built-in providers/ instead of commands
+    providers: tuple[str, ...] = ()
 
 
-# Built-in sources, in display order, each in its own section: a product
-# switches on its own, so its accounts stay together (merge = true in
-# external.toml draws a same-email login on the Claude card instead).
 BUILTIN = (
     Source("agy", title="Antigravity", every=300, timeout=240, providers=("agy",)),
     Source("codex", title="Codex", label="Codex", providers=("codex",)),
     Source("plans", title="Coding plans", providers=("kimi-coding", "zai-glm", "opencode-go")),
 )
-# Window prefix per built-in provider ("Kimi 5h"), beside the source label.
 PRODUCT = {"kimi-coding": "Kimi", "zai-glm": "GLM", "opencode-go": "OpenCode"}
 
 
@@ -114,7 +82,6 @@ def config_path() -> Path:
 
 
 def load_sources(path: Path | None = None) -> list[Source]:
-    """The built-in sources, as ``external.toml`` replaces, disables or adds to them."""
     try:
         with (path or config_path()).open("rb") as stream:
             raw = tomllib.load(stream)
@@ -132,10 +99,14 @@ def load_sources(path: Path | None = None) -> list[Source]:
         base = sources.get(name) or Source(name)
         cmd, switch = entry.get("list"), entry.get("switch")
         if _is_cmd(cmd):
-            base = replace(base, list_cmd=tuple(cmd), providers=(),
-                           switch_cmd=tuple(switch) if _is_cmd(switch) else ())
+            base = replace(
+                base,
+                list_cmd=tuple(cmd),
+                providers=(),
+                switch_cmd=tuple(switch) if _is_cmd(switch) else (),
+            )
         elif not base.providers:
-            continue  # a new source needs a list command
+            continue
         sources[name] = replace(
             base,
             title=str(entry.get("title") or base.title or name),
@@ -153,8 +124,14 @@ def _is_cmd(value: object) -> bool:
 
 def _run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        stdin=subprocess.DEVNULL, timeout=timeout, creationflags=_NO_WINDOW,
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        timeout=timeout,
+        creationflags=_NO_WINDOW,
     )
 
 
@@ -191,30 +168,42 @@ def _parse(source: Source, rows: list, fetched_at: float | None) -> list[Externa
                 note=str(w.get("note") or ""),
                 resets=str(w["resets"]) if w.get("resets") else None,
             )
-            for w in (raw_windows if isinstance(raw_windows, list) else ()) if isinstance(w, dict)
+            for w in (raw_windows if isinstance(raw_windows, list) else ())
+            if isinstance(w, dict)
         )
-        accounts.append(ExternalAccount(
-            source=source.name,
-            account=row["account"],
-            active=bool(row.get("active")),
-            plan=by_hand.get(row["account"]) or by_hand.get("*") or (str(row["plan"]) if row.get("plan") else None),
-            note=str(row.get("note") or ""),
-            error=str(row.get("error") or ""),
-            windows=windows,
-            switchable=(bool(source.switch_cmd) or (bool(source.providers) and row.get("switchable") is True))
-            and row["account"] != "-",
-            product=str(row.get("product") or ""),
-            reset_credits=_credits(row.get("reset_credits")),
-            fetched_at=(_positive(row.get("fetched_at"), 0) or None)
-            if source.providers or "fetched_at" in row else fetched_at,
-        ))
+        raw_priority = row.get("priority", 0)
+        priority = raw_priority if type(raw_priority) is int else 0
+        raw_threshold = row.get("threshold")
+        threshold = (
+            float(raw_threshold)
+            if type(raw_threshold) in (int, float) and math.isfinite(raw_threshold)
+            else None
+        )
+        accounts.append(
+            ExternalAccount(
+                source=source.name,
+                account=row["account"],
+                active=bool(row.get("active")),
+                plan=by_hand.get(row["account"]) or by_hand.get("*") or (str(row["plan"]) if row.get("plan") else None),
+                note=str(row.get("note") or ""),
+                error=str(row.get("error") or ""),
+                windows=windows,
+                switchable=(bool(source.switch_cmd) or (bool(source.providers) and row.get("switchable") is True))
+                and row["account"] != "-",
+                product=str(row.get("product") or ""),
+                reset_credits=_credits(row.get("reset_credits")),
+                fetched_at=(_positive(row.get("fetched_at"), 0) or None)
+                if source.providers or "fetched_at" in row
+                else fetched_at,
+                number=str(row.get("number") or ""),
+                alias=str(row.get("alias") or ""),
+                held=bool(row.get("held")),
+                priority=priority,
+                threshold=threshold,
+            )
+        )
     return accounts
 
-
-# -- the store: last good rows per source, shared by every cswap process ----------
-# Like the Claude usage store: screens paint from it at once, a run happens only
-# when the entry is older than the source's interval, an in-flight claim keeps two
-# processes from running the same command, and a failed run keeps the last rows.
 
 def store_path() -> Path:
     return get_backup_root() / STORE_NAME
@@ -253,8 +242,42 @@ def _write_store(data: dict, name: str, entry: dict) -> None:
     atomic_write_text(store_path(), json.dumps(data, ensure_ascii=False))
 
 
+def invalidate_source(name: str) -> None:
+    path = store_path()
+    if not path.exists():
+        return
+    try:
+        with _store_lock():
+            data = _read_store()
+            entry = _entry(data, name)
+            if not entry:
+                return
+            entry.update(at=0, attempted_at=0, claim=None, claimed_at=0)
+            _write_store(data, name, entry)
+    except (OSError, LockError, ValueError):
+        pass
+
+
+def drop_account(name: str, account: str) -> None:
+    path = store_path()
+    if not path.exists():
+        return
+    try:
+        with _store_lock():
+            data = _read_store()
+            entry = _entry(data, name)
+            if not entry:
+                return
+            rows = entry.get("rows")
+            if isinstance(rows, list):
+                entry["rows"] = [r for r in rows if not (isinstance(r, dict) and r.get("account") == account)]
+            entry.update(at=0, attempted_at=0, claim=None, claimed_at=0)
+            _write_store(data, name, entry)
+    except (OSError, LockError, ValueError):
+        pass
+
+
 def stored(source: Source) -> list[ExternalAccount]:
-    """The last good rows, without running anything (empty when never fetched)."""
     entry = _source_entry(_read_store(), source)
     rows = entry.get("rows")
     accounts = _parse(source, rows, _positive(entry.get("at"), 0) or None) if isinstance(rows, list) else []
@@ -288,12 +311,17 @@ def _claim(source: Source, force: bool) -> str | None:
         now = time.time()
         if _claimed(entry, source, now):
             return None
-        if not force and (_recent(entry, "attempted_at", source.every, now)
-                          or _recent(entry, "at", source.every, now)):
+        if not force and (
+            _recent(entry, "attempted_at", source.every, now)
+            or _recent(entry, "at", source.every, now)
+        ):
             return None
         claim = uuid4().hex
-        _write_store(data, source.name, {**entry, "claim": claim, "claimed_at": now,
-                                        "source_key": _source_key(source)})
+        _write_store(
+            data,
+            source.name,
+            {**entry, "claim": claim, "claimed_at": now, "source_key": _source_key(source)},
+        )
         return claim
 
 
@@ -317,43 +345,54 @@ def _credits(value: object) -> dict | None:
     credits = {"available": value["available"], "next_expiry": expiry if isinstance(expiry, str) else None}
     scopes = value.get("by_scope")
     if isinstance(scopes, dict):
-        counts = {name: scopes[name] for name in ("5h", "7d")
-                  if type(scopes.get(name)) is int and scopes[name] >= 0}
+        counts = {
+            name: scopes[name]
+            for name in ("5h", "7d")
+            if type(scopes.get(name)) is int and scopes[name] >= 0
+        }
         if counts:
             credits["by_scope"] = counts
     if value.get("eligible") is False:
         credits["eligible"] = False
-    kinds = [{"kind": str(k["kind"]), "count": k["count"],
-              "expires": k.get("expires") if isinstance(k.get("expires"), str) else None}
-             for k in value.get("kinds") or []
-             if isinstance(k, dict) and k.get("kind") and type(k.get("count")) is int and k["count"] >= 0]
+    kinds = [
+        {
+            "kind": str(k["kind"]),
+            "count": k["count"],
+            "expires": k.get("expires") if isinstance(k.get("expires"), str) else None,
+        }
+        for k in value.get("kinds") or []
+        if isinstance(k, dict) and k.get("kind") and type(k.get("count")) is int and k["count"] >= 0
+    ]
     if kinds:
         credits["kinds"] = kinds
     return credits
 
 
 def _keep_last_windows(previous: object, rows: list, previous_at: float | None = None) -> list:
-    """An account read without windows (skipped for low memory, a failed call)
-    keeps the bars of its last reading, with this read's reason under them."""
     last = {r.get("account"): r for r in previous if isinstance(r, dict)} if isinstance(previous, list) else {}
     kept = []
     for row in rows:
         old = last.get(row.get("account")) if isinstance(row, dict) else None
         signed_out = isinstance(row, dict) and str(row.get("error") or "").startswith("re-login needed")
-        if isinstance(row, dict) and not row.get("windows") and isinstance(old, dict) and old.get("windows")                 and not signed_out:  # a dead login's last bars would read as a live account
-            row = {**row, "windows": old["windows"], "fetched_at": old.get("fetched_at", previous_at),
-                   "plan": row.get("plan") or old.get("plan"),
-                   "error": f"{row.get('error') or 'not read'}; showing the last reading"}
+        if (
+            isinstance(row, dict)
+            and not row.get("windows")
+            and isinstance(old, dict)
+            and old.get("windows")
+            and not signed_out
+        ):
+            row = {
+                **row,
+                "windows": old["windows"],
+                "fetched_at": old.get("fetched_at", previous_at),
+                "plan": row.get("plan") or old.get("plan"),
+                "error": f"{row.get('error') or 'not read'}; showing the last reading",
+            }
         kept.append(row)
     return kept
 
 
 def fetch(source: Source, *, force: bool = False) -> list[ExternalAccount]:
-    """Rows for the source: the store's while fresh or claimed, else a new run.
-
-    A failed run keeps the last good rows with the lookup error or, with
-    none stored, becomes one error row.
-    """
     try:
         claim = _claim(source, force)
     except (OSError, LockError):
@@ -364,7 +403,7 @@ def fetch(source: Source, *, force: bool = False) -> list[ExternalAccount]:
     rows = []
     try:
         if source.providers:
-            rows = _builtin_rows(source, force)  # empty: nothing configured, the source hides
+            rows = _builtin_rows(source, force)
         else:
             proc = _run(list(source.list_cmd), source.timeout)
             if proc.returncode != 0:
@@ -379,7 +418,7 @@ def fetch(source: Source, *, force: bool = False) -> list[ExternalAccount]:
         error = "Could not run the list command"
     except ValueError:
         error = "list output is not JSON"
-    except Exception as exc:  # a built-in provider failing must not take the screen down
+    except Exception as exc:
         error = f"{source.name} lookup failed: {type(exc).__name__}"
     try:
         _finish(source, claim, rows, error)
@@ -389,7 +428,6 @@ def fetch(source: Source, *, force: bool = False) -> list[ExternalAccount]:
 
 
 def mark_active(source: Source, account: str) -> None:
-    """After a switch, move the stored active flag so every screen shows it now."""
     with _store_lock():
         data = _read_store()
         entry = _source_entry(data, source)
@@ -403,7 +441,6 @@ def mark_active(source: Source, account: str) -> None:
 
 
 def switch(source: Source, account: str) -> tuple[bool, str]:
-    """Switch one account: the provider's login store, or the switch command."""
     if source.providers:
         return _builtin_switch(source, account)
     if not source.switch_cmd:
@@ -420,10 +457,7 @@ def switch(source: Source, account: str) -> tuple[bool, str]:
     return True, f"switched {source.name} to {account}"
 
 
-# -- built-in providers --------------------------------------------------------------
-
 def _iso(value: object) -> str | None:
-    """ISO UTC from an ISO string or epoch seconds/milliseconds; None otherwise."""
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -439,8 +473,6 @@ def _iso(value: object) -> str | None:
 
 
 def _window_order(w) -> tuple:
-    """Claude rows read 5h, 7d, then per-model; external windows follow the same
-    order: Claude family first, then by window length."""
     family, _, period = w.name.replace("Claude and GPT", "Claude").rpartition(" ")
     unit = {"m": 60, "h": 3600, "d": 86400}.get(period[-1:], 0)
     try:
@@ -450,17 +482,39 @@ def _window_order(w) -> tuple:
     return (family != "Claude", family, seconds, w.name)
 
 
-def _builtin_rows(source: Source, force: bool) -> list[dict]:
-    from claude_swap.providers.quota import collect_quota
+def _provider_metadata(provider: str) -> tuple[dict[str, str], dict]:
+    from claude_swap.providers.account_meta import load_meta
+    from claude_swap.providers.codex_policy import load_policies
+    from claude_swap.providers.common import ProviderError, home
 
+    root = home()
+    try:
+        aliases = load_meta(root / provider).aliases
+    except ProviderError:
+        aliases = {}
+    try:
+        policies = load_policies(root, provider)
+    except ProviderError:
+        policies = {}
+    return aliases, policies
+
+
+def _builtin_rows(source: Source, force: bool) -> list[dict]:
+    from claude_swap.providers.codex_policy import Policy
+    from claude_swap.providers.quota import SWITCHERS, collect_quota
+
+    meta_cache: dict[str, tuple[dict[str, str], dict]] = {}
     rows = []
     for row in collect_quota(source.providers, refresh=force):
         if row.status == "unconfigured":
             continue
         account = row.account
-        if row.provider in PRODUCT:  # coding plans: name the plan, not the key's label
-            account = row.provider if account in ("-", "default", "CodexBar", "OpenCode", "Kimi CLI") \
+        if row.provider in PRODUCT:
+            account = (
+                row.provider
+                if account in ("-", "default", "CodexBar", "OpenCode", "Kimi CLI")
                 else f"{row.provider} {account}"
+            )
         product = PRODUCT.get(row.provider, "")
         note = ""
         credits = row.reset_credits
@@ -468,6 +522,14 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
         if row.retry_at and row.retry_at > time.time():
             retry = datetime.fromtimestamp(row.retry_at, timezone.utc).astimezone()
             error = f"{error} / Retry {retry:%m-%d %H:%M}".strip(" /")
+        alias = ""
+        policy = Policy()
+        if row.provider in SWITCHERS and row.login_ref:
+            if row.provider not in meta_cache:
+                meta_cache[row.provider] = _provider_metadata(row.provider)
+            aliases, policies = meta_cache[row.provider]
+            alias = aliases.get(row.login_ref, "")
+            policy = policies.get(row.login_ref, Policy())
         rows.append({
             "account": account,
             "product": product or source.label,
@@ -476,8 +538,15 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
             "note": note,
             "error": error,
             "fetched_at": row.fetched_at,
+            "number": row.number or "",
+            "alias": alias,
+            "held": policy.held,
+            "priority": policy.priority,
+            "threshold": policy.threshold,
             "reset_credits": None if credits is None else {
-                "available": credits.available_count, "next_expiry": credits.next_expiry, "by_scope": credits.by_scope,
+                "available": credits.available_count,
+                "next_expiry": credits.next_expiry,
+                "by_scope": credits.by_scope,
                 **({"eligible": False} if credits.eligible is False else {}),
             },
             "switchable": bool(row.switchable),
@@ -509,15 +578,12 @@ def _builtin_switch(source: Source, account: str) -> tuple[bool, str]:
     except (LockError, OSError, ValueError):
         return False, "Could not access the local login store"
     invalidate_quota(provider)
-    if before is not None and next((a.login.identity for a in store.roster()[0] if a.label == label), None)             == before.identity:
+    if before is not None and next(
+        (a.login.identity for a in store.roster()[0] if a.label == label), None
+    ) == before.identity:
         return True, f"{provider} account {label} is already active"
-    # A running agy or codex keeps the login it started with.
     return True, f"Active {provider} account {label}. Restart a running {provider} to use it"
 
-
-# -- plan names set by hand -------------------------------------------------------------
-# For what a provider does not report (an Antigravity tier, a Kimi membership):
-# ``cswap plan <source> <account|*> <name>``. A name set here wins over the provider's.
 
 def _plans_path() -> Path:
     return get_backup_root() / PLANS_NAME
@@ -530,8 +596,11 @@ def plan_overrides() -> dict[str, dict[str, str]]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {s: {a: n for a, n in accounts.items() if isinstance(n, str) and n.strip()}
-            for s, accounts in data.items() if isinstance(accounts, dict)}
+    return {
+        s: {a: n for a, n in accounts.items() if isinstance(n, str) and n.strip()}
+        for s, accounts in data.items()
+        if isinstance(accounts, dict)
+    }
 
 
 def set_plan(source: str, account: str, name: str | None) -> None:
@@ -553,10 +622,13 @@ def plan_command(argv: list[str], prog: str) -> int:
 
     parser = argparse.ArgumentParser(
         prog=f"{prog} plan",
-        description="Set the plan name shown for an account on the watch screen, "
-                    "for what a provider does not report (an Antigravity tier, a Kimi membership).")
+        description=(
+            "Set the plan name shown for an account, "
+            "for what a provider does not report (an Antigravity tier, a Kimi membership)."
+        ),
+    )
     parser.add_argument("source", nargs="?", help="watch source: agy, codex, plans, or one of yours")
-    parser.add_argument("account", nargs="?", help="account as the watch screen shows it, or * for every account")
+    parser.add_argument("account", nargs="?", help="account number, alias, email, or * for every account")
     parser.add_argument("name", nargs="?", help='plan name, e.g. "Ultra"')
     parser.add_argument("--unset", action="store_true", help="remove the name")
     args = parser.parse_args(argv)
@@ -573,11 +645,25 @@ def plan_command(argv: list[str], prog: str) -> int:
     known = {s.name for s in load_sources()}
     if args.source not in known:
         parser.error(f"unknown source {args.source!r}; sources: {', '.join(sorted(known))}")
+    target = args.account
+    if args.source in ("agy", "codex") and target != "*":
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS
+
+        try:
+            target = SWITCHERS[args.source](home()).resolve(target).label
+        except (ProviderError, OSError, ValueError):
+            pass
     try:
-        set_plan(args.source, args.account, None if args.unset else args.name)
+        set_plan(args.source, target, None if args.unset else args.name)
     except (OSError, LockError):
         print("Could not save the plan name", file=sys.stderr)
         return 1
+    invalidate_source(args.source)
+    if args.source in ("agy", "codex"):
+        from claude_swap.providers.quota import invalidate_quota
+
+        invalidate_quota(args.source)
     shown = "removed" if args.unset else f"set to {args.name.strip()}"
-    print(f"{args.source} {args.account}: plan {shown}")
+    print(f"{args.source} {target}: plan {shown}")
     return 0

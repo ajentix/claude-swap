@@ -1,5 +1,3 @@
-"""The provider quota table and its account switch actions."""
-
 from __future__ import annotations
 
 from datetime import datetime
@@ -9,13 +7,33 @@ from rich.markup import escape
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.screen import ModalScreen, Screen
 from textual.containers import Vertical
+from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, Footer, Static
 
-from claude_swap.providers.common import KST, ProviderAccountQuota, ProviderError, home, quota_cells, quota_status, reset_clock, reset_credit_cells
+from claude_swap import external
+from claude_swap.providers.account_meta import load_meta
+from claude_swap.providers.codex_policy import Policy, load_policies, set_policy
+from claude_swap.providers.common import (
+    KST,
+    ProviderAccountQuota,
+    ProviderError,
+    home,
+    quota_cells,
+    quota_status,
+    reset_clock,
+    reset_credit_cells,
+)
 from claude_swap.providers.quota import SWITCHERS, collect_quota, invalidate_quota
-from claude_swap.providers.reset import OUTCOMES, RESET_PROVIDERS, ResetIntent, ResetOffer, ResetOptions, reset_options, redeem_reset
+from claude_swap.providers.reset import (
+    OUTCOMES,
+    RESET_PROVIDERS,
+    ResetIntent,
+    ResetOffer,
+    ResetOptions,
+    redeem_reset,
+    reset_options,
+)
 from claude_swap.tui.modals import ConfirmModal
 
 
@@ -45,10 +63,19 @@ class ResetCreditsScreen(ModalScreen[ResetIntent | None]):
         table.add_columns("Credit", "Applies to", "Expires (KST)", "Left", "Status")
         now = datetime.now(KST)
         for index, offer in enumerate(self.options.offers, 1):
-            table.add_row(*map(Text, (
-                str(index), ", ".join(offer.windows) or "Unspecified", reset_clock(offer.expires_at, now),
-                str(offer.remaining), "Available" if offer.usable else "Held",
-            )), key=str(index))
+            table.add_row(
+                *map(
+                    Text,
+                    (
+                        str(index),
+                        ", ".join(offer.windows) or "Unspecified",
+                        reset_clock(offer.expires_at, now),
+                        str(offer.remaining),
+                        "Available" if offer.usable else "Held",
+                    ),
+                ),
+                key=str(index),
+            )
         message = self.options.warning
         if self.options.pending_state:
             state = self.options.pending_state
@@ -107,6 +134,9 @@ class QuotaScreen(Screen):
     BINDINGS = [
         Binding("r", "refresh_quota", "Refresh"),
         Binding("x", "reset_credit", "Reset credits"),
+        Binding("d", "toggle_hold", "Hold/Disable"),
+        Binding("delete,D", "remove_selected", "Remove"),
+        Binding("a", "add_active", "Add active"),
         Binding("enter", "switch_selected", "Switch", priority=True),
         Binding("escape", "app.pop_screen", "Back"),
         *[Binding(str(i), f"switch_number({i})", show=False) for i in range(1, 10)],
@@ -141,6 +171,21 @@ class QuotaScreen(Screen):
         rows = collect_quota(refresh=force, switcher=self.app.switcher)
         self.app.call_from_thread(self._display, rows)
 
+    def _provider_badges(self) -> dict[str, tuple[dict[str, str], dict[str, Policy]]]:
+        root = home()
+        badges: dict[str, tuple[dict[str, str], dict[str, Policy]]] = {}
+        for name in SWITCHERS:
+            try:
+                aliases = load_meta(root / name).aliases
+            except ProviderError:
+                aliases = {}
+            try:
+                policies = load_policies(root, name)
+            except ProviderError:
+                policies = {}
+            badges[name] = (aliases, policies)
+        return badges
+
     def _display(self, rows: list[ProviderAccountQuota]) -> None:
         self._busy = False
         if not self.is_mounted:
@@ -152,42 +197,181 @@ class QuotaScreen(Screen):
         self._table_accounts.clear()
         self._shortcuts = [row for row in rows if row.switchable and not row.active][:9]
         shortcuts = {(row.provider, row.number): str(i) for i, row in enumerate(self._shortcuts, 1)}
+        badges = self._provider_badges()
         now = datetime.now(KST)
         for row in rows:
             key = shortcuts.get((row.provider, row.number), "")
-            label = f"{key} {row.account}" if key else row.account
+            aliases, policies = badges.get(row.provider, ({}, {}))
+            alias = aliases.get(row.login_ref or "", "")
+            policy = policies.get(row.login_ref or "", Policy())
+            account_name = f"{alias} ({row.account})" if alias else row.account
+            if policy.held:
+                account_name += " (held)"
+            if policy.priority:
+                account_name += f" p:{policy.priority}"
+            label = f"{key} {account_name}" if key else account_name
             if row.active:
                 label = f"* {label}"
             status = quota_status(row, now)
             for index, item in enumerate(row.windows or (() if row.reset_credits else (None,))):
                 remaining, reset = quota_cells(item, now) if item else ("-", "-")
-                table.add_row(*map(Text, (
-                    row.provider if index == 0 else "", label if index == 0 else "",
-                    (row.plan or "-") if index == 0 else "", item.name if item else "-",
-                    remaining, reset, status if index == 0 else "",
-                )))
+                table.add_row(
+                    *map(
+                        Text,
+                        (
+                            row.provider if index == 0 else "",
+                            label if index == 0 else "",
+                            (row.plan or "-") if index == 0 else "",
+                            item.name if item else "-",
+                            remaining,
+                            reset,
+                            status if index == 0 else "",
+                        ),
+                    )
+                )
                 self._table_accounts.append(row)
             if row.reset_credits:
                 remaining, expiry, note = reset_credit_cells(row.reset_credits, now)
-                table.add_row(*map(Text, (
-                    "" if row.windows else row.provider, "" if row.windows else label, "",
-                    "Reset credits", remaining, expiry, note if row.windows else " / ".join(filter(None, (status, note))),
-                )))
+                table.add_row(
+                    *map(
+                        Text,
+                        (
+                            "" if row.windows else row.provider,
+                            "" if row.windows else label,
+                            "",
+                            "Reset credits",
+                            remaining,
+                            expiry,
+                            note if row.windows else " / ".join(filter(None, (status, note))),
+                        ),
+                    )
+                )
                 self._table_accounts.append(row)
         if rows:
-            index = next((i for i, row in enumerate(self._table_accounts) if previous and
-                          (row.provider, row.account, row.number) == (previous.provider, previous.account, previous.number)), None)
+            index = next(
+                (
+                    i
+                    for i, row in enumerate(self._table_accounts)
+                    if previous and (row.provider, row.account, row.number) == (previous.provider, previous.account, previous.number)
+                ),
+                None,
+            )
             table.move_cursor(row=index if index is not None else 0)
         self.query_one("#quota-status", Static).update("" if rows else "No provider accounts configured.")
+
+    def _highlighted_row(self) -> ProviderAccountQuota | None:
+        cursor = self.query_one(DataTable).cursor_row
+        if 0 <= cursor < len(self._table_accounts):
+            return self._table_accounts[cursor]
+        return None
 
     def action_refresh_quota(self) -> None:
         self._refresh(True)
 
-    def action_reset_credit(self) -> None:
-        cursor = self.query_one(DataTable).cursor_row
-        if self._busy or self.app.busy or not 0 <= cursor < len(self._table_accounts):
+    def action_toggle_hold(self) -> None:
+        row = self._highlighted_row()
+        if row is None or self._busy or self.app.busy or row.account == "-":
             return
-        row = self._table_accounts[cursor]
+        if row.provider == "claude":
+            if row.number:
+                self.app.do_toggle_disabled(row.number)
+                self._refresh(False)
+            return
+        if row.provider not in SWITCHERS:
+            self.notify("Hold/disable is unavailable for this provider", severity="warning")
+            return
+        self._busy = True
+        self.query_one("#quota-status", Static).update("Updating account policy...")
+        self.run_worker(partial(self._toggle_hold_blocking, row), thread=True, exit_on_error=False)
+
+    def _toggle_hold_blocking(self, row: ProviderAccountQuota) -> None:
+        try:
+            root = home()
+            account = SWITCHERS[row.provider](root).resolve(row.account)
+            current = load_policies(root, row.provider).get(account.login.identity, Policy())
+            updated = set_policy(root, account.login.identity, held=not current.held, provider=row.provider)
+            invalidate_quota(row.provider)
+            verb = "Held" if updated.held else "Released"
+            self.app.call_from_thread(self._mutation_done, f"{verb} {row.provider} account {account.label}", True)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else "Could not update account policy"
+            self.app.call_from_thread(self._mutation_done, msg, False)
+
+    def action_remove_selected(self) -> None:
+        row = self._highlighted_row()
+        if row is None or self._busy or self.app.busy or row.account == "-":
+            return
+        if row.provider == "claude":
+            if row.number:
+                self.app.confirm_remove(row.number, row.account)
+            return
+        if row.provider not in SWITCHERS:
+            self.notify("Removal is unavailable for this provider", severity="warning")
+            return
+        self.app.push_screen(
+            ConfirmModal(
+                f"Remove saved {row.provider} account ({escape(row.account)})?\n\n"
+                "Its stored credentials, alias, and policy are deleted.",
+                title=f"Remove {row.provider} account",
+                yes_label="Remove",
+            ),
+            partial(self._on_remove_confirmed, row),
+        )
+
+    def _on_remove_confirmed(self, row: ProviderAccountQuota, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+        self._busy = True
+        self.query_one("#quota-status", Static).update("Removing account...")
+        self.run_worker(partial(self._remove_blocking, row), thread=True, exit_on_error=False)
+
+    def _remove_blocking(self, row: ProviderAccountQuota) -> None:
+        try:
+            result = SWITCHERS[row.provider](home()).remove(row.account)
+            invalidate_quota(row.provider)
+            external.drop_account(row.provider, result.label)
+            self.app.call_from_thread(self._mutation_done, f"Removed saved {row.provider} account {result.label}", True)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else "Could not remove account"
+            self.app.call_from_thread(self._mutation_done, msg, False)
+
+    def action_add_active(self) -> None:
+        row = self._highlighted_row()
+        if row is None or self._busy or self.app.busy:
+            return
+        if row.provider == "claude":
+            self.app.action_add_current()
+            return
+        if row.provider not in SWITCHERS:
+            self.notify("Adding active logins is unavailable for this provider", severity="warning")
+            return
+        self._busy = True
+        self.query_one("#quota-status", Static).update(f"Saving active {row.provider} login...")
+        self.run_worker(partial(self._add_blocking, row.provider), thread=True, exit_on_error=False)
+
+    def _add_blocking(self, provider: str) -> None:
+        try:
+            label = SWITCHERS[provider](home()).add()
+            invalidate_quota(provider)
+            self.app.call_from_thread(self._mutation_done, f"Saved {provider} account {label}", True)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else f"Could not save active {provider} login"
+            self.app.call_from_thread(self._mutation_done, msg, False)
+
+    def _mutation_done(self, message: str, ok: bool) -> None:
+        self._busy = False
+        if not self.is_mounted:
+            return
+        self.notify(message, markup=False, severity="information" if ok else "error")
+        if ok:
+            self._refresh(False)
+        else:
+            self.query_one("#quota-status", Static).update(message)
+
+    def action_reset_credit(self) -> None:
+        row = self._highlighted_row()
+        if self._busy or self.app.busy or row is None:
+            return
         if row.provider not in RESET_PROVIDERS or row.account == "-" or (row.provider != "zai-glm" and not row.number):
             self.notify("Reset credit redemption is unavailable for this account", severity="warning")
             return
@@ -251,9 +435,9 @@ class QuotaScreen(Screen):
                 self._refresh(False)
 
     def action_switch_selected(self) -> None:
-        cursor = self.query_one(DataTable).cursor_row
-        if 0 <= cursor < len(self._table_accounts):
-            self._switch(self._table_accounts[cursor])
+        row = self._highlighted_row()
+        if row is not None:
+            self._switch(row)
 
     def action_switch_number(self, number: int) -> None:
         if number <= len(self._shortcuts):

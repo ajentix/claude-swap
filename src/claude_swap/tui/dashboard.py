@@ -30,7 +30,7 @@ from textual.widgets import Footer, ListView, Static
 from claude_swap import external
 from claude_swap.exceptions import LockError
 from claude_swap.models import AccountsSnapshot
-from claude_swap.tui.modals import ChoiceModal
+from claude_swap.tui.modals import ChoiceModal, ConfirmModal
 from claude_swap.tui.widgets import (
     AccountCard, AccountItem, AccountsPanel, ExternalHeader, ExternalItem, ExternalRow, MenuItem,
     ext_label_width, usage_rows,
@@ -95,12 +95,41 @@ class DashboardScreen(Screen):
         ]
 
     def _add_entries(self) -> MenuEntries:
-        return [
+        from claude_swap.providers.common import home
+        from claude_swap.providers.quota import SWITCHERS
+
+        entries: MenuEntries = [
             ("Sign in to another account…", "add-signin"),
             ("From current Claude Code login", "add-login"),
             ("From a setup-token / API key…", "add-token"),
-            _BACK,
         ]
+        root = home()
+        for provider, label in (("agy", "Antigravity"), ("codex", "Codex")):
+            if provider in SWITCHERS and (root / provider).exists():
+                entries.append((f"From current {label} login", f"provider-add:{provider}"))
+        entries.append(_BACK)
+        return entries
+
+    def _saved_provider_accounts(self) -> list[tuple[str, object, object]]:
+        from claude_swap.providers.codex_policy import Policy, load_policies
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS
+
+        root = home()
+        items = []
+        for provider, cls in SWITCHERS.items():
+            store = cls(root)
+            try:
+                accounts = store.saved_roster()
+            except (ProviderError, OSError, ValueError):
+                continue
+            try:
+                policies = load_policies(root, provider)
+            except ProviderError:
+                policies = {}
+            for acc in accounts:
+                items.append((provider, acc, policies.get(acc.login.identity, Policy())))
+        return items
 
     def _remove_entries(self) -> MenuEntries:
         snap = self.app.snapshot
@@ -112,12 +141,13 @@ class DashboardScreen(Screen):
             )
             for acc in (snap.accounts if snap else ())
         ]
+        for provider, acc, _ in self._saved_provider_accounts():
+            name = f"{acc.alias} ({acc.label})" if acc.alias else acc.label
+            entries.append((f"[{provider}] {acc.number}  {name}", f"provider-remove:{provider}:{acc.label}"))
         entries.append(_BACK)
         return entries
 
     def _disable_entries(self) -> MenuEntries:
-        """One row per account, labelled with its current state and the action
-        selecting it will take (enable a disabled one, disable an active one)."""
         snap = self.app.snapshot
         entries: MenuEntries = []
         for acc in (snap.accounts if snap else ()):
@@ -126,6 +156,13 @@ class DashboardScreen(Screen):
             state = "  (disabled)" if acc.disabled else ""
             entries.append(
                 (f"{acc.number}  {name}{state}   {action}", f"disable:{acc.number}")
+            )
+        for provider, acc, policy in self._saved_provider_accounts():
+            name = f"{acc.alias} ({acc.label})" if acc.alias else acc.label
+            action = "→ release" if policy.held else "→ hold"
+            state = "  (held)" if policy.held else ""
+            entries.append(
+                (f"[{provider}] {acc.number}  {name}{state}   {action}", f"provider-disable:{provider}:{acc.label}")
             )
         entries.append(_BACK)
         return entries
@@ -192,6 +229,27 @@ class DashboardScreen(Screen):
                 "?",
             )
             app.confirm_remove(number, email)
+        elif action_id.startswith("provider-add:"):
+            provider = action_id.split(":", 1)[1]
+            self.run_worker(
+                partial(self._add_provider_blocking, provider),
+                thread=True,
+                group="provider-action",
+                exit_on_error=False,
+            )
+            await self._pop_menu()
+        elif action_id.startswith("provider-remove:"):
+            _, provider, label = action_id.split(":", 2)
+            self._confirm_provider_remove(provider, label)
+        elif action_id.startswith("provider-disable:"):
+            _, provider, label = action_id.split(":", 2)
+            self.run_worker(
+                partial(self._toggle_provider_hold_blocking, provider, label),
+                thread=True,
+                group="provider-action",
+                exit_on_error=False,
+            )
+            await self._pop_menu()
         elif action_id == "theme-menu":
             await self._push_menu("theme", self._theme_entries())
         elif action_id.startswith("theme:"):
@@ -209,6 +267,83 @@ class DashboardScreen(Screen):
             actions[action_id]()
 
     # -- actions ----------------------------------------------------------------
+
+    def _confirm_provider_remove(self, provider: str, label: str) -> None:
+        self.app.push_screen(
+            ConfirmModal(
+                f"Remove saved {provider} account ({label})?\n\n"
+                "Its stored credentials, alias, and policy are deleted.",
+                title=f"Remove {provider} account",
+                yes_label="Remove",
+            ),
+            partial(self._on_provider_remove_confirm, provider, label),
+        )
+
+    def _on_provider_remove_confirm(self, provider: str, label: str, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+        self.run_worker(
+            partial(self._remove_provider_blocking, provider, label),
+            thread=True,
+            group="provider-action",
+            exit_on_error=False,
+        )
+
+    def _add_provider_blocking(self, provider: str) -> None:
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS, invalidate_quota
+
+        try:
+            root = home()
+            result = SWITCHERS[provider](root).add_account()
+            invalidate_quota(provider, root)
+            verb = "Saved" if result.created else "Updated"
+            msg = f"{verb} {provider} account #{result.number} ({result.label})"
+            ok = True
+        except (ProviderError, LockError, OSError, ValueError) as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else f"Could not save active {provider} login"
+            ok = False
+        self.app.call_from_thread(self._provider_action_done, msg, ok, False)
+
+    def _remove_provider_blocking(self, provider: str, label: str) -> None:
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS, invalidate_quota
+
+        try:
+            root = home()
+            result = SWITCHERS[provider](root).remove(label)
+            invalidate_quota(provider, root)
+            external.drop_account(provider, result.label)
+            msg = f"Removed saved {provider} account {result.label}"
+            ok = True
+        except (ProviderError, LockError, OSError, ValueError) as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else f"Could not remove {provider} account"
+            ok = False
+        self.app.call_from_thread(self._provider_action_done, msg, ok, True)
+
+    def _toggle_provider_hold_blocking(self, provider: str, label: str) -> None:
+        from claude_swap.providers.codex_policy import Policy, load_policies, set_policy
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS, invalidate_quota
+
+        try:
+            root = home()
+            account = SWITCHERS[provider](root).resolve(label)
+            current = load_policies(root, provider).get(account.login.identity, Policy())
+            updated = set_policy(root, account.login.identity, held=not current.held, provider=provider)
+            invalidate_quota(provider, root)
+            verb = "Held" if updated.held else "Released"
+            msg = f"{verb} {provider} account {account.label}"
+            ok = True
+        except (ProviderError, LockError, OSError, ValueError) as exc:
+            msg = str(exc) if isinstance(exc, ProviderError) else f"Could not update {provider} policy"
+            ok = False
+        self.app.call_from_thread(self._provider_action_done, msg, ok, False)
+
+    def _provider_action_done(self, message: str, ok: bool, pop_menu: bool) -> None:
+        self.app.notify(message, severity="information" if ok else "error")
+        if pop_menu and self.is_mounted:
+            self.call_later(self._pop_menu)
 
     def action_open_switch(self) -> None:
         if not isinstance(self.app.screen, SwitchScreen):
@@ -389,6 +524,8 @@ class WatchScreen(AccountListScreen):
     BINDINGS = [
         Binding("s", "toggle_select", "Switch"),
         Binding("enter", "select_highlighted", "Confirm", priority=True),
+        Binding("d", "toggle_selected_hold", "Hold/Disable"),
+        Binding("x", "remove_selected", "Remove"),
         Binding("tab", "next_product", "Next product", show=False, priority=True),
         Binding("shift+tab", "previous_product", "Previous product", show=False, priority=True),
         Binding("f", "refresh_all", "Refresh", show=False),
@@ -737,9 +874,113 @@ class WatchScreen(AccountListScreen):
         self._move_to_product(-1)
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("select_highlighted", "next_product", "previous_product") and not self._selecting:
-            return False  # hidden and inert until selection is armed
+        if action in (
+            "select_highlighted",
+            "next_product",
+            "previous_product",
+            "toggle_selected_hold",
+            "remove_selected",
+        ) and not self._selecting:
+            return False
         return True
+
+    def action_toggle_selected_hold(self) -> None:
+        if not self._selecting:
+            return
+        item = self.query_one("#accounts", ListView).highlighted_child
+        if isinstance(item, AccountItem):
+            self.app.do_toggle_disabled(item.number)
+            self._set_selecting(False)
+            return
+        if isinstance(item, ExternalItem):
+            source = self._sources.get(item.acc.source)
+            if source is None or not any(p in ("agy", "codex") for p in source.providers):
+                self.app.notify(f"{item.acc.source} does not support hold/disable", severity="warning")
+                return
+            provider = next(p for p in source.providers if p in ("agy", "codex"))
+            self.run_worker(
+                partial(self._toggle_external_hold_blocking, source, provider, item.acc.account),
+                thread=True,
+                group=f"external-policy-{provider}",
+                exit_on_error=False,
+            )
+            self._set_selecting(False)
+
+    def _toggle_external_hold_blocking(self, source: external.Source, provider: str, account: str) -> None:
+        from claude_swap.providers.codex_policy import Policy, load_policies, set_policy
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS, invalidate_quota
+
+        try:
+            root = home()
+            resolved = SWITCHERS[provider](root).resolve(account)
+            current = load_policies(root, provider).get(resolved.login.identity, Policy())
+            updated = set_policy(root, resolved.login.identity, held=not current.held, provider=provider)
+            invalidate_quota(provider, root)
+            verb = "Held" if updated.held else "Released"
+            ok, msg = True, f"{verb} {provider} account {resolved.label}"
+        except (ProviderError, LockError, OSError, ValueError) as exc:
+            ok, msg = False, str(exc) if isinstance(exc, ProviderError) else f"Could not update {provider} policy"
+        self.app.call_from_thread(self._external_mutated, source, ok, msg, True)
+
+    def action_remove_selected(self) -> None:
+        if not self._selecting:
+            return
+        item = self.query_one("#accounts", ListView).highlighted_child
+        if isinstance(item, AccountItem):
+            self.app.confirm_remove(item.number, item.email)
+            self._set_selecting(False)
+            return
+        if isinstance(item, ExternalItem):
+            source = self._sources.get(item.acc.source)
+            if source is None or not any(p in ("agy", "codex") for p in source.providers):
+                self.app.notify(f"{item.acc.source} does not support removal", severity="warning")
+                return
+            provider = next(p for p in source.providers if p in ("agy", "codex"))
+            self.app.push_screen(
+                ConfirmModal(
+                    f"Remove saved {provider} account ({item.acc.account})?\n\n"
+                    "Its stored credentials, alias, and policy are deleted.",
+                    title=f"Remove {provider} account",
+                    yes_label="Remove",
+                ),
+                partial(self._on_external_remove_confirm, source, provider, item.acc.account),
+            )
+            self._set_selecting(False)
+
+    def _on_external_remove_confirm(
+        self, source: external.Source, provider: str, account: str, confirmed: bool | None
+    ) -> None:
+        if not confirmed:
+            return
+        self.run_worker(
+            partial(self._remove_external_blocking, source, provider, account),
+            thread=True,
+            group=f"external-remove-{provider}",
+            exit_on_error=False,
+        )
+
+    def _remove_external_blocking(self, source: external.Source, provider: str, account: str) -> None:
+        from claude_swap.providers.common import ProviderError, home
+        from claude_swap.providers.quota import SWITCHERS, invalidate_quota
+
+        try:
+            root = home()
+            result = SWITCHERS[provider](root).remove(account)
+            invalidate_quota(provider, root)
+            external.drop_account(source.name, result.label)
+            ok, msg = True, f"Removed saved {provider} account {result.label}"
+        except (ProviderError, LockError, OSError, ValueError) as exc:
+            ok, msg = False, str(exc) if isinstance(exc, ProviderError) else f"Could not remove {provider} account"
+        self.app.call_from_thread(self._external_mutated, source, ok, msg, False)
+
+    def _external_mutated(self, source: external.Source, ok: bool, message: str, force_fetch: bool) -> None:
+        self.app.notify(message, severity="information" if ok else "error")
+        if ok:
+            self._external[source.name] = external.stored(source)
+            self.call_later(self._sync_external)
+            if force_fetch:
+                self._external_tick(force=True)
 
     def _index_after_build(
         self, snap: AccountsSnapshot, first_build: bool, previous: int | None

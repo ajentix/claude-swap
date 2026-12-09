@@ -1,11 +1,10 @@
-"""Per-login auto-switch policy for Codex and Antigravity logins, keyed by login identity."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.locking import FileLock
+from claude_swap.models import normalize_account_threshold
 
 from .common import ProviderError, read_json, write_json
 
@@ -14,6 +13,13 @@ from .common import ProviderError, read_json, write_json
 class Policy:
     priority: int = 0
     held: bool = False
+    threshold: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {"priority": self.priority, "held": self.held}
+        if self.threshold is not None:
+            data["threshold"] = self.threshold
+        return data
 
 
 POLICY_NAME = ".account-policy.json"
@@ -33,37 +39,79 @@ def decision_lock(root: Path, provider: str = "codex") -> FileLock:
 def load_policies(root: Path, provider: str = "codex") -> dict[str, Policy]:
     try:
         data = read_json(_path(root, provider)) or {}
-        policies = {}
+        policies: dict[str, Policy] = {}
         for identity, item in data.items():
             if not isinstance(item, dict):
                 raise ValueError
-            priority, held = item.get("priority", 0), item.get("held", False)
+            priority = item.get("priority", 0)
+            held = item.get("held", False)
+            raw_threshold = item.get("threshold")
             if type(priority) is not int or type(held) is not bool:
                 raise ValueError
-            policies[identity] = Policy(priority, held)
+            threshold = None if raw_threshold is None else normalize_account_threshold(raw_threshold)
+            policies[identity] = Policy(priority, held, threshold)
         return policies
     except (OSError, ValueError):
         raise ProviderError(f"Cannot read {NAMES[provider]} auto-switch policies") from None
 
 
-def set_policy(root: Path, identity: str, *, priority: int | None = None,
-               held: bool | None = None, provider: str = "codex") -> Policy:
+def _write_policies(path: Path, policies: dict[str, Policy]) -> None:
+    if policies:
+        write_json(path, {key: value.to_dict() for key, value in policies.items()})
+    else:
+        path.unlink(missing_ok=True)
+
+
+def set_policy(
+    root: Path,
+    identity: str,
+    *,
+    priority: int | None = None,
+    held: bool | None = None,
+    threshold: object | None = None,
+    clear_threshold: bool = False,
+    provider: str = "codex",
+) -> Policy:
+    parsed_threshold: float | None = None
+    if threshold is not None:
+        try:
+            parsed_threshold = normalize_account_threshold(threshold)
+        except ValueError as exc:
+            raise ProviderError(str(exc)) from None
     path = _path(root, provider)
     with decision_lock(root, provider):
         policies = load_policies(root, provider)
         previous = policies.get(identity, Policy())
-        updated = Policy(previous.priority if priority is None else priority,
-                         previous.held if held is None else held)
+        next_threshold = (
+            None
+            if clear_threshold
+            else (previous.threshold if threshold is None else parsed_threshold)
+        )
+        updated = Policy(
+            previous.priority if priority is None else priority,
+            previous.held if held is None else held,
+            next_threshold,
+        )
         if updated == Policy():
             policies.pop(identity, None)
         else:
             policies[identity] = updated
-        write_json(path, {key: vars(value) for key, value in policies.items()})
+        _write_policies(path, policies)
         return updated
 
 
+def remove_policy(root: Path, identity: str, provider: str = "codex") -> bool:
+    path = _path(root, provider)
+    with decision_lock(root, provider):
+        policies = load_policies(root, provider)
+        if identity not in policies:
+            return False
+        policies.pop(identity, None)
+        _write_policies(path, policies)
+        return True
+
+
 def load_families(root: Path, provider: str = "agy") -> tuple[str, ...] | None:
-    """Saved Antigravity quota groups watched by auto-switch, or None for all."""
     try:
         data = read_json(root / provider / CONFIG_NAME) or {}
         raw = data.get("families")

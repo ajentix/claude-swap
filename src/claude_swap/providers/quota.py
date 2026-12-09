@@ -1,5 +1,3 @@
-"""Collect provider quota rows and cache only the rendered data, per provider."""
-
 from __future__ import annotations
 
 import math
@@ -16,7 +14,16 @@ from .agy import AgyAccounts, agy_quota
 from .api import CODING_ENDPOINTS, coding_plan_jobs
 from .claude import claude_jobs
 from .codex import CodexAccounts, codex_quota
-from .common import ProviderAccountQuota, ProviderError, QuotaWindow, ResetCredits, home, object_dict, read_json, write_json
+from .common import (
+    ProviderAccountQuota,
+    ProviderError,
+    QuotaWindow,
+    ResetCredits,
+    home,
+    object_dict,
+    read_json,
+    write_json,
+)
 
 PROVIDERS = ("claude", "agy", "codex", *CODING_ENDPOINTS)
 SWITCHERS = {"agy": AgyAccounts, "codex": CodexAccounts}
@@ -30,7 +37,6 @@ def _ttl_for(name: str, max_age: float | None) -> float:
 
 
 def quota_payload(rows: list[ProviderAccountQuota]) -> dict:
-    # JSON arrays are intentional even though the immutable Python rows use tuples.
     accounts = [asdict(row) for row in rows]
     for row in accounts:
         row.pop("login_ref")
@@ -63,15 +69,23 @@ def _deadline(entry: dict, name: str) -> float:
     return value if type(value) in (int, float) and math.isfinite(value) else 0
 
 
-def _matches_roster(rows: list[ProviderAccountQuota], codex_accounts) -> bool:
-    if codex_accounts is None:
+def _matches_roster(rows: list[ProviderAccountQuota], accounts_bundle) -> bool:
+    if accounts_bundle is None:
         return True
-    expected = {(a.label, a.login.identity, a.active) for a in codex_accounts[0]}
-    return {(r.account, r.login_ref, r.active) for r in rows if r.account != "-"} == expected
+    expected = {(a.label, a.login.identity, a.active, a.number) for a in accounts_bundle[0]}
+    return {(r.account, r.login_ref, r.active, r.number) for r in rows if r.account != "-"} == expected
 
 
-def _claim(path: Path, names: tuple[str, ...], started: float, max_age: float | None,
-           refresh: bool, refresh_login: bool, codex_accounts) -> tuple[dict, list[str]]:
+def _claim(
+    path: Path,
+    names: tuple[str, ...],
+    started: float,
+    max_age: float | None,
+    refresh: bool,
+    refresh_login: bool,
+    codex_accounts,
+    agy_accounts,
+) -> tuple[dict, list[str]]:
     with FileLock(path.with_suffix(".lock"), timeout=2):
         data = _load_cache(path)
         rows, pending = {}, []
@@ -80,31 +94,51 @@ def _claim(path: Path, names: tuple[str, ...], started: float, max_age: float | 
             view = _decode_rows(entry)
             in_progress = _deadline(entry, "claim_until") > started
             waiting = _deadline(entry, "retry_at") > started
-            fresh = _fresh(entry, name, view, started, max_age, refresh_login, codex_accounts)
+            fresh = _fresh(entry, name, view, started, max_age, refresh_login, codex_accounts, agy_accounts)
             if in_progress or waiting or (view is not None and fresh and not refresh):
                 if view is not None and not fresh:
                     view = [replace(row, status="stale") if row.status == "ok" else row for row in view]
-                rows[name] = view if view is not None else [ProviderAccountQuota(
-                    name, "-", status="pending" if in_progress else "backoff",
-                    error="Quota refresh already in progress" if in_progress else "Provider asked to retry later",
-                    retry_at=entry.get("retry_at"),
-                )]
+                rows[name] = view if view is not None else [
+                    ProviderAccountQuota(
+                        name,
+                        "-",
+                        status="pending" if in_progress else "backoff",
+                        error="Quota refresh already in progress" if in_progress else "Provider asked to retry later",
+                        retry_at=entry.get("retry_at"),
+                    )
+                ]
                 continue
-            data[name] = {**entry, "started_at": started, "claim_started_at": started,
-                          "claim_until": time.time() + CLAIM_TTL}
+            data[name] = {
+                **entry,
+                "started_at": started,
+                "claim_started_at": started,
+                "claim_until": time.time() + CLAIM_TTL,
+            }
             pending.append(name)
         if pending:
             write_json(path, data)
         return rows, pending
 
 
-def _fresh(entry: dict, name: str, rows: list[ProviderAccountQuota] | None, started: float,
-           max_age: float | None, refresh_login: bool, codex_accounts) -> bool:
+def _fresh(
+    entry: dict,
+    name: str,
+    rows: list[ProviderAccountQuota] | None,
+    started: float,
+    max_age: float | None,
+    refresh_login: bool,
+    codex_accounts,
+    agy_accounts,
+) -> bool:
     if rows is None or not 0 <= started - _deadline(entry, "fetched_at") < _ttl_for(name, max_age):
         return False
     if name == "codex":
-        return (_matches_roster(rows, codex_accounts)
-                and not (refresh_login and entry.get("probe_only")))
+        return (
+            _matches_roster(rows, codex_accounts)
+            and not (refresh_login and entry.get("probe_only"))
+        )
+    if name == "agy":
+        return _matches_roster(rows, agy_accounts)
     return True
 
 
@@ -118,14 +152,12 @@ def _update_cache(path: Path, changes: dict) -> None:
                 if _deadline(current, "started_at") <= entry["started_at"]:
                     data[name] = entry
                 elif current.get("claim_started_at") == entry["started_at"]:
-                    # The accounts changed while the read ran. Drop the old rows,
-                    # but keep a server deadline and release the original claim.
                     current.pop("claim_started_at", None)
                     current.pop("claim_until", None)
                     current["retry_at"] = max(_deadline(current, "retry_at"), entry["retry_at"])
             write_json(path, data)
     except (LockError, OSError, ValueError, TypeError):
-        pass  # The measurement is still available when the cache cannot be written.
+        pass
 
 
 def invalidate_quota(provider: str, root: Path | None = None) -> None:
@@ -144,11 +176,23 @@ def invalidate_quota(provider: str, root: Path | None = None) -> None:
             write_json(path, data)
     except (OSError, LockError):
         pass
+    from claude_swap import external
+
+    source_name = provider if provider in SWITCHERS else ("plans" if provider in CODING_ENDPOINTS else None)
+    if source_name is not None:
+        external.invalidate_source(source_name)
 
 
-def _jobs(provider: str, root: Path, switcher=None, *,
-          refresh_login: bool = True, codex_accounts=None,
-          refresh: bool = False) -> list[Callable[[], ProviderAccountQuota]]:
+def _jobs(
+    provider: str,
+    root: Path,
+    switcher=None,
+    *,
+    refresh_login: bool = True,
+    codex_accounts=None,
+    agy_accounts=None,
+    refresh: bool = False,
+) -> list[Callable[[], ProviderAccountQuota]]:
     if provider == "claude":
         if switcher is None:
             from claude_swap.switcher import ClaudeAccountSwitcher
@@ -157,9 +201,15 @@ def _jobs(provider: str, root: Path, switcher=None, *,
         return claude_jobs(switcher, refresh=refresh)
     if provider in SWITCHERS:
         store = SWITCHERS[provider](root)
-        accounts, error = codex_accounts if provider == "codex" and codex_accounts is not None else store.roster()
+        if provider == "codex" and codex_accounts is not None:
+            accounts, error = codex_accounts
+        elif provider == "agy" and agy_accounts is not None:
+            accounts, error = agy_accounts
+        else:
+            accounts, error = store.roster()
         jobs = [
-            (lambda account=account: agy_quota(store, account)) if provider == "agy"
+            (lambda account=account: agy_quota(store, account))
+            if provider == "agy"
             else (lambda account=account: codex_quota(account, store, refresh_login=refresh_login))
             for account in accounts
         ]
@@ -174,27 +224,59 @@ def _run_job(provider: str, job: Callable[[], ProviderAccountQuota]) -> Provider
         row = job()
         return replace(row, fetched_at=time.time()) if row.status == "ok" and row.fetched_at is None else row
     except ProviderError as exc:
-        return ProviderAccountQuota(provider, "-", status="error", error=str(exc),
-                                    retry_at=exc.retry_after, http_status=exc.status_code)
+        return ProviderAccountQuota(
+            provider,
+            "-",
+            status="error",
+            error=str(exc),
+            retry_at=exc.retry_after,
+            http_status=exc.status_code,
+        )
     except Exception:
         return ProviderAccountQuota(provider, "-", status="error", error="Quota lookup failed")
 
 
-def collect_quota(providers: Iterable[str] = PROVIDERS, *, refresh: bool = False,
-                  root: Path | None = None, switcher=None, max_age: float | None = None,
-                  refresh_login: bool = True, codex_accounts=None) -> list[ProviderAccountQuota]:
+def _with_plan_override(row: ProviderAccountQuota, overrides: dict[str, dict[str, str]]) -> ProviderAccountQuota:
+    if not overrides or row.account == "-":
+        return row
+    if row.provider in SWITCHERS:
+        source_plans = overrides.get(row.provider, {})
+        manual = source_plans.get(row.account) or source_plans.get("*")
+    elif row.provider in CODING_ENDPOINTS:
+        source_plans = overrides.get("plans", {})
+        manual = (
+            source_plans.get(f"{row.provider} {row.account}")
+            or source_plans.get(row.provider)
+            or source_plans.get(row.account)
+            or source_plans.get("*")
+        )
+    else:
+        return row
+    return replace(row, plan=manual) if manual else row
+
+
+def collect_quota(
+    providers: Iterable[str] = PROVIDERS,
+    *,
+    refresh: bool = False,
+    root: Path | None = None,
+    switcher=None,
+    max_age: float | None = None,
+    refresh_login: bool = True,
+    codex_accounts=None,
+    agy_accounts=None,
+) -> list[ProviderAccountQuota]:
     root = home() if root is None else root
     path = root / "quota_cache.json"
     names = tuple(dict.fromkeys(providers))
     started = time.time()
-    # Fresh cache hits take no lock and do not touch credential stores.
     cache = _load_cache(path)
     rows = {}
     pending = []
     for name in names:
         entry = object_dict(cache.get(name))
         cached = _decode_rows(entry) if not refresh else None
-        if not _fresh(entry, name, cached, started, max_age, refresh_login, codex_accounts):
+        if not _fresh(entry, name, cached, started, max_age, refresh_login, codex_accounts, agy_accounts):
             cached = None
         if cached is None:
             pending.append(name)
@@ -202,7 +284,16 @@ def collect_quota(providers: Iterable[str] = PROVIDERS, *, refresh: bool = False
             rows[name] = cached
     if pending:
         try:
-            existing, pending = _claim(path, tuple(pending), started, max_age, refresh, refresh_login, codex_accounts)
+            existing, pending = _claim(
+                path,
+                tuple(pending),
+                started,
+                max_age,
+                refresh,
+                refresh_login,
+                codex_accounts,
+                agy_accounts,
+            )
             rows.update(existing)
         except (OSError, LockError, ValueError):
             for name in pending:
@@ -214,16 +305,23 @@ def collect_quota(providers: Iterable[str] = PROVIDERS, *, refresh: bool = False
             ThreadPoolExecutor(max_workers=8) as requests,
             ThreadPoolExecutor(max_workers=2) as agy_requests,
         ):
-            options = {} if refresh_login and codex_accounts is None else {
-                "refresh_login": refresh_login, "codex_accounts": codex_accounts,
-            }
+            options: dict[str, object] = {}
+            if not refresh_login or codex_accounts is not None:
+                options["refresh_login"] = refresh_login
+                options["codex_accounts"] = codex_accounts
+            if agy_accounts is not None:
+                options["agy_accounts"] = agy_accounts
             discovered = {
-                discovery.submit(_jobs, name, root, switcher, **options,
-                                 **({"refresh": refresh} if name == "claude" else {})): name
+                discovery.submit(
+                    _jobs,
+                    name,
+                    root,
+                    switcher,
+                    **options,
+                    **({"refresh": refresh} if name == "claude" else {}),
+                ): name
                 for name in pending
             }
-            # Submit each provider as soon as its roster is ready, even when another
-            # provider is waiting for a Keychain prompt.
             tasks = {}
             for future in as_completed(discovered):
                 name = discovered[future]
@@ -231,27 +329,46 @@ def collect_quota(providers: Iterable[str] = PROVIDERS, *, refresh: bool = False
                     pool = agy_requests if name == "agy" else requests
                     tasks[name] = [pool.submit(_run_job, name, job) for job in future.result()]
                 except ProviderError as exc:
-                    rows[name] = [ProviderAccountQuota(name, "-", status="error", error=str(exc),
-                                                       retry_at=exc.retry_after, http_status=exc.status_code)]
+                    rows[name] = [
+                        ProviderAccountQuota(
+                            name,
+                            "-",
+                            status="error",
+                            error=str(exc),
+                            retry_at=exc.retry_after,
+                            http_status=exc.status_code,
+                        )
+                    ]
                 except Exception:
                     rows[name] = [ProviderAccountQuota(name, "-", status="error", error="Cannot read provider accounts")]
             for name, futures in tasks.items():
                 rows[name] = [future.result() for future in futures]
         changes = {
-            name: {"started_at": started, "fetched_at": time.time(),
-                   "retry_at": max((row.retry_at or 0 for row in rows[name]), default=0),
-                   "probe_only": not refresh_login and name == "codex" and
-                   any(row.http_status == 401 for row in rows[name]),
-                   "rows": [asdict(row) for row in rows[name]]}
+            name: {
+                "started_at": started,
+                "fetched_at": time.time(),
+                "retry_at": max((row.retry_at or 0 for row in rows[name]), default=0),
+                "probe_only": (
+                    not refresh_login
+                    and name == "codex"
+                    and any(row.http_status == 401 for row in rows[name])
+                ),
+                "rows": [asdict(row) for row in rows[name]],
+            }
             for name in pending
         }
         _update_cache(path, changes)
-    return [_with_claude_inventory(row) for name in names for row in rows[name] or ()]
+    from claude_swap import external
+
+    overrides = external.plan_overrides()
+    return [
+        _with_plan_override(_with_claude_inventory(row), overrides)
+        for name in names
+        for row in rows[name] or ()
+    ]
 
 
 def _with_claude_inventory(row: ProviderAccountQuota) -> ProviderAccountQuota:
-    """Claude rows show the reset credits the CLI identity read (claude_resets),
-    cached rows included: cswap's own usage read only ever sees 'not offered'."""
     if row.provider != "claude":
         return row
     from .claude_resets import cached
