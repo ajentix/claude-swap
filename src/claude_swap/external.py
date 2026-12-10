@@ -71,6 +71,7 @@ class Source:
 
 BUILTIN = (
     Source("agy", title="Antigravity", every=300, timeout=240, providers=("agy",)),
+    Source("google-ai-ultra", title="Google AI Ultra", label="Gemini", every=120, providers=("google-ai-ultra",)),
     Source("codex", title="Codex", label="Codex", providers=("codex",)),
     Source("plans", title="Coding plans", providers=("kimi-coding", "zai-glm", "opencode-go")),
 )
@@ -512,7 +513,7 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
         if row.provider in PRODUCT:
             account = (
                 row.provider
-                if account in ("-", "default", "CodexBar", "OpenCode", "Kimi CLI")
+                if account in ("-", "default", "CodexBar", "OpenCode", "Kimi CLI", "omp")
                 else f"{row.provider} {account}"
             )
         product = PRODUCT.get(row.provider, "")
@@ -627,7 +628,7 @@ def plan_command(argv: list[str], prog: str) -> int:
             "for what a provider does not report (an Antigravity tier, a Kimi membership)."
         ),
     )
-    parser.add_argument("source", nargs="?", help="watch source: agy, codex, plans, or one of yours")
+    parser.add_argument("source", nargs="?", help="watch source: agy, google-ai-ultra, codex, plans, or one of yours")
     parser.add_argument("account", nargs="?", help="account number, alias, email, or * for every account")
     parser.add_argument("name", nargs="?", help='plan name, e.g. "Ultra"')
     parser.add_argument("--unset", action="store_true", help="remove the name")

@@ -7,7 +7,7 @@ cswap quota --provider agy --provider codex --json --refresh
 
 The table shows remaining quota, the active login (`*`), and reset times in KST. JSON has `schemaVersion` and an `accounts` array. Each row includes `provider`, `account`, `number`, `active`, `switchable`, `plan`, `windows`, `status` and `error`. Windows include `name`, `remaining_pct`, UTC `resets_at` and `disabled`. When Codex blocks a login, the window at its limit reads `remaining_pct` 0 and the other window keeps its own figure; `disabled` is set only when the block has no window at its limit to explain it. Missing values are `null`. `cswap list --json` still uses the Claude list schema.
 
-Watch, quota, and Codex auto-switch share provider readings in `~/.cswap/quota_cache.json` (60 seconds by default; 300 seconds for Antigravity, with automatic backoff on HTTP 429/5xx). `--refresh` requests a fresh reading when no other collector holds the provider's claim and no `Retry-After` is active. Each account retains its own measurement time. The table shows read and retry times in KST. JSON adds Unix times `fetched_at` and `retry_at`, and the upstream `http_status` when available. Claude quota also reuses recent usage-endpoint readings and account backoff from the native Claude store. The direct quota collector calls usage endpoints or Antigravity's `/usage` command.
+Watch, quota, and Codex auto-switch share provider readings in `~/.cswap/quota_cache.json` (60 seconds by default; 300 seconds for Antigravity, with automatic backoff on HTTP 429/5xx; 120 seconds for Google AI Ultra). `--refresh` requests a fresh reading when no other collector holds the provider's claim and no `Retry-After` is active. Each account retains its own measurement time. The table shows read and retry times in KST. JSON adds Unix times `fetched_at` and `retry_at`, and the upstream `http_status` when available. Claude quota also reuses recent usage-endpoint readings and account backoff from the native Claude store. The direct quota collector calls usage endpoints, Antigravity's `/usage` command, or `omp usage --provider google-ai-ultra --json` for Google AI Ultra.
 
 ## Login diagnostics
 
@@ -125,7 +125,7 @@ An account on hold is excluded from automatic selection and can still be selecte
 
 Use the `KIMI_CODING_API_KEY`, `ZAI_API_KEY` and `OPENCODE_GO_API_KEY` environment variables, or put account definitions in `~/.cswap/providers.toml`. A provider can have multiple named tables. `api_key_env` names an environment variable. `api_key` can hold the value directly in a private config file. OpenCode Go can also use `session_env`, `session` or the `OPENCODE_GO_SESSION` environment variable for its `x-opencode-session` header.
 
-When a provider has no explicit configuration, `cswap` checks existing CodexBar and OpenCode logins, then the managed Kimi CLI configuration for Kimi Coding. These credential stores are read-only. A provider without a key shows `unconfigured`.
+When a provider has no explicit configuration, `cswap` checks existing CodexBar and OpenCode logins, then the managed Kimi CLI configuration for Kimi Coding, and finally `omp` (`omp token`) for Kimi Coding and z.ai GLM. These credential stores are read-only. A provider without a key shows `unconfigured`.
 
 ```toml
 [kimi-coding.personal]

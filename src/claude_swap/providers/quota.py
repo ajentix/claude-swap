@@ -24,11 +24,12 @@ from .common import (
     read_json,
     write_json,
 )
+from .google_ultra import PROVIDER as GOOGLE_ULTRA_PROVIDER, google_ultra_jobs
 
-PROVIDERS = ("claude", "agy", "codex", *CODING_ENDPOINTS)
+PROVIDERS = ("claude", "agy", GOOGLE_ULTRA_PROVIDER, "codex", *CODING_ENDPOINTS)
 SWITCHERS = {"agy": AgyAccounts, "codex": CodexAccounts}
 TTL = 60
-PROVIDER_TTL = {"agy": 300}
+PROVIDER_TTL = {"agy": 300, GOOGLE_ULTRA_PROVIDER: 120}
 CLAIM_TTL = 180
 
 
@@ -178,7 +179,11 @@ def invalidate_quota(provider: str, root: Path | None = None) -> None:
         pass
     from claude_swap import external
 
-    source_name = provider if provider in SWITCHERS else ("plans" if provider in CODING_ENDPOINTS else None)
+    source_name = (
+        provider
+        if provider in SWITCHERS or provider == GOOGLE_ULTRA_PROVIDER
+        else ("plans" if provider in CODING_ENDPOINTS else None)
+    )
     if source_name is not None:
         external.invalidate_source(source_name)
 
@@ -199,6 +204,8 @@ def _jobs(
 
             switcher = ClaudeAccountSwitcher()
         return claude_jobs(switcher, refresh=refresh)
+    if provider == GOOGLE_ULTRA_PROVIDER:
+        return google_ultra_jobs(root)
     if provider in SWITCHERS:
         store = SWITCHERS[provider](root)
         if provider == "codex" and codex_accounts is not None:
@@ -239,7 +246,7 @@ def _run_job(provider: str, job: Callable[[], ProviderAccountQuota]) -> Provider
 def _with_plan_override(row: ProviderAccountQuota, overrides: dict[str, dict[str, str]]) -> ProviderAccountQuota:
     if not overrides or row.account == "-":
         return row
-    if row.provider in SWITCHERS:
+    if row.provider in SWITCHERS or row.provider == GOOGLE_ULTRA_PROVIDER:
         source_plans = overrides.get(row.provider, {})
         manual = source_plans.get(row.account) or source_plans.get("*")
     elif row.provider in CODING_ENDPOINTS:

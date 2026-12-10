@@ -50,9 +50,9 @@ def runs(tmp_path, name="agy") -> int:
 class TestConfig:
     def test_builtin_sources_without_a_file(self, root):
         sources = external.load_sources()
-        assert [s.name for s in sources] == ["agy", "codex", "plans"]
+        assert [s.name for s in sources] == ["agy", "google-ai-ultra", "codex", "plans"]
         assert all(s.providers and not s.list_cmd for s in sources)
-        assert [s.merge for s in sources] == [False, False, False]
+        assert [s.merge for s in sources] == [False, False, False, False]
 
     def test_file_replaces_disables_and_adds(self, root):
         (root / external.CONFIG_NAME).write_text(
@@ -60,12 +60,12 @@ class TestConfig:
             '[[source]]\nname = "codex"\nenabled = false\n\n'
             '[[source]]\nname = "mine"\nlist = ["x"]\nswitch = ["y", "{account}"]\nlabel = "me"\nmerge = true\n\n'
             '[[source]]\nname = "broken"\nlist = "not a list"\n', "utf-8")
-        agy, plans, mine = external.load_sources()
+        agy, ultra, plans, mine = external.load_sources()
         assert agy == external.BUILTIN[0]
+        assert ultra == external.BUILTIN[1]
         assert (plans.list_cmd, plans.providers, plans.every, plans.title) == (("z",), (), 30.0, "Coding plans")
         assert (mine.list_cmd, mine.switch_cmd, mine.label, mine.merge, mine.title) == (
             ("x",), ("y", "{account}"), "me", True, "mine")
-
 
 class TestBuiltin:
     def test_rows_from_providers(self, root, monkeypatch):
@@ -84,7 +84,7 @@ class TestBuiltin:
         ]
         monkeypatch.setattr(quota, "collect_quota", lambda providers, refresh=False: [
             r for r in rows if r.provider in providers])
-        agy, codex, plans = external.BUILTIN
+        agy, _ultra, codex, plans = external.BUILTIN
         (a,) = external.fetch(agy)
         assert (a.account, a.active, a.switchable) == ("a@example.com", True, True)
         assert [(w.name, w.used_pct, w.note) for w in a.windows] == [("Claude 5h", 20.0, ""), ("Gemini 7d", None, "blocked")]
@@ -94,14 +94,14 @@ class TestBuiltin:
         assert c.reset_credits == {"available": 2, "next_expiry": None}
         (k,) = external.fetch(plans)  # the unconfigured plan stays hidden
         assert (k.account, [w.name for w in k.windows], k.switchable) == ("kimi-coding", ["Kimi 7d"], False)
-
     def test_nothing_configured_hides_the_source(self, root, monkeypatch):
         from claude_swap.providers import quota
         from claude_swap.providers.common import ProviderAccountQuota
 
         monkeypatch.setattr(quota, "collect_quota", lambda providers, refresh=False: [
             ProviderAccountQuota(p, "-", status="unconfigured") for p in providers])
-        assert external.fetch(external.BUILTIN[2]) == []
+        plans = next(s for s in external.BUILTIN if s.name == "plans")
+        assert external.fetch(plans) == []
 
     def test_switch_uses_the_login_store(self, root, monkeypatch):
         from claude_swap.providers import quota
@@ -129,10 +129,11 @@ class TestBuiltin:
 
         monkeypatch.setitem(quota.SWITCHERS, "codex", Store)
         monkeypatch.setattr(quota, "invalidate_quota", lambda provider, root=None: calls.append(f"invalidate {provider}"))
-        assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "Active codex account a@example.com. Restart a running codex to use it")
+        by_name = {s.name: s for s in external.BUILTIN}
+        assert external.switch(by_name["codex"], "a@example.com") == (True, "Active codex account a@example.com. Restart a running codex to use it")
         assert calls == ["a@example.com", "invalidate codex"]
-        assert external.switch(external.BUILTIN[1], "a@example.com") == (True, "codex account a@example.com is already active")
-        assert external.switch(external.BUILTIN[2], "kimi-coding") == (False, "plans is view-only")
+        assert external.switch(by_name["codex"], "a@example.com") == (True, "codex account a@example.com is already active")
+        assert external.switch(by_name["plans"], "kimi-coding") == (False, "plans is view-only")
 
 
 class TestStore:
@@ -378,7 +379,8 @@ class TestResetCreditsAndNotStarted:
         row = ProviderAccountQuota("zai-glm", "default", windows=(QuotaWindow("5h", 20),),
                                    reset_credits=ResetCredits(3, by_scope={"5h": 0, "7d": 3}))
         monkeypatch.setattr(quota, "collect_quota", lambda *_args, **_kwargs: [row])
-        account, = external.fetch(external.BUILTIN[2])
+        plans = next(s for s in external.BUILTIN if s.name == "plans")
+        account, = external.fetch(plans)
         rows = widgets.ext_rows(account, "", 120, 12).plain
         assert "GLM resets" in rows and "7d 3" in rows and "5h 0" not in rows
 

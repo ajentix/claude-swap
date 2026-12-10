@@ -11,6 +11,7 @@ from claude_swap import oauth
 from .api import CODING_ENDPOINTS, _credential, coding_plan_config
 from .codex_policy import Policy, load_policies
 from .common import ProviderError, display_text, home, jwt_claims, object_dict, timestamp
+from .google_ultra import PROVIDER as GOOGLE_ULTRA_PROVIDER, list_google_ultra_accounts
 from .quota import PROVIDERS, SWITCHERS, collect_quota
 
 
@@ -31,6 +32,7 @@ class Check:
 _SIGN_IN = {
     "claude": "claude /login, then cswap add",
     "agy": "agy, then cswap agy add",
+    GOOGLE_ULTRA_PROVIDER: "Run `omp login google-ai-ultra` (or `/login` in omp)",
     "codex": "codex login, then cswap codex add",
     **{
         name: f"Configure {settings[1][0]} or sign in with the provider"
@@ -135,6 +137,26 @@ def _native_checks(provider: str, root: Path) -> list[Check]:
     return rows
 
 
+def _google_ultra_checks(user_home: Path | None = None) -> list[Check]:
+    accounts, error, state = list_google_ultra_accounts(user_home=user_home)
+    if state == "unconfigured":
+        return []
+    if state == "cli-missing":
+        return [Check(GOOGLE_ULTRA_PROVIDER, "-", "PATH", "cli-missing", action="Install omp or add it to PATH")]
+    if state == "error":
+        return [
+            Check(
+                GOOGLE_ULTRA_PROVIDER,
+                "-",
+                "omp",
+                "error",
+                action=_SIGN_IN[GOOGLE_ULTRA_PROVIDER],
+                detail=error,
+            )
+        ]
+    return [Check(GOOGLE_ULTRA_PROVIDER, label, "omp", "configured") for label in accounts]
+
+
 def _coding_checks(provider: str, root: Path) -> list[Check]:
     _, settings, source = coding_plan_config(root, provider)
     rows = []
@@ -161,6 +183,8 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
         try:
             if provider == "claude":
                 rows = _claude_checks()
+            elif provider == GOOGLE_ULTRA_PROVIDER:
+                rows = _google_ultra_checks()
             elif provider in SWITCHERS:
                 rows = _native_checks(provider, root)
             else:
@@ -172,15 +196,20 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
         return results
     readings = collect_quota(providers, refresh=True, refresh_login=False, root=root)
     by_account = {(r.provider, r.number or r.account): r for r in readings}
+    by_ref = {(r.provider, r.login_ref): r for r in readings if r.login_ref}
     checked = []
     for row in results:
         reading = by_account.get((row.provider, row.number or row.account))
+        if reading is None:
+            reading = by_ref.get((row.provider, row.account))
         if reading is None or row.status in {"cli-missing", "error"}:
             checked.append(row)
             continue
         action = row.action
         if reading.http_status in {401, 403}:
             action = _SIGN_IN[row.provider] if reading.http_status == 401 else "Verify subscription access for this login"
+        elif reading.status == "error" and (reading.error or "").startswith("re-login needed"):
+            action = _SIGN_IN[row.provider]
         detail = reading.error or row.detail
         checked.append(replace(row, quota_status=reading.status, detail=detail, action=action))
     return checked

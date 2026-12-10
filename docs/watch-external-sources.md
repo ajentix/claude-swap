@@ -31,7 +31,8 @@ Coding plans
 Nothing to configure for what cswap already manages ([provider setup](provider-quota.md)):
 
 - **Antigravity** and **Codex**: the active login plus every login saved with `cswap agy add` / `cswap codex add`. Save each account once while signed in to it; after that the watch screen switches between them.
-- **Kimi Coding, z.ai, OpenCode Go**: any plan whose key cswap can find (environment variable, `providers.toml`, or an existing CodexBar, OpenCode or Kimi CLI login).
+- **Google AI Ultra**: view-only subscription quota read through `omp` (`omp usage --provider google-ai-ultra --json`) when signed in with `omp`.
+- **Kimi Coding, z.ai, OpenCode Go**: any plan whose key cswap can find (environment variable, `providers.toml`, or an existing CodexBar, OpenCode, Kimi CLI or `omp` login).
 
 A provider with nothing set up stays hidden.
 

@@ -6,15 +6,18 @@ import json
 import math
 import os
 import sqlite3
+import subprocess
 import time
 import tomllib
 from contextlib import closing
 from pathlib import Path
 
-from .common import ProviderError, object_dict, objects, read_json
+from .common import ProviderError, object_dict, objects, process_options, read_json
+from .google_ultra import find_omp_binary, omp_environment
 
 _CODEXBAR_IDS = {"kimi-coding": "kimi", "zai-glm": "zai", "opencode-go": "opencodego"}
 _OPENCODE_IDS = {"kimi-coding": "kimi-for-coding", "zai-glm": "zai-coding-plan", "opencode-go": "opencode-go"}
+_OMP_IDS = {"kimi-coding": "kimi-code", "zai-glm": "zai"}
 _KIMI_HOSTS = ("https://api.kimi.com", "https://api.kimi.ai")
 
 
@@ -91,6 +94,37 @@ def _kimi_cli_key(home: Path) -> tuple[str, str | None]:
     return "", None
 
 
+def _omp_key(provider: str, home: Path) -> str:
+    omp_provider = _OMP_IDS.get(provider)
+    if not omp_provider:
+        return ""
+    agent_dir = _home_path("PI_CODING_AGENT_DIR", home / ".omp" / "agent")
+    if not agent_dir.is_dir():
+        return ""
+    if not ((agent_dir / "models.yml").is_file() or (agent_dir / "agent.db").is_file()):
+        return ""
+    binary = find_omp_binary(home)
+    if not binary:
+        return ""
+    try:
+        proc = subprocess.run(
+            [binary, "token", omp_provider],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+            env=omp_environment(agent_dir),
+            **process_options(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return _key(proc.stdout)
+
+
 def local_coding_credential(provider: str, home: Path) -> tuple[str, str, str | None]:
     """Return an existing key, its display label and a fixed regional endpoint."""
     try:
@@ -102,6 +136,8 @@ def local_coding_credential(provider: str, home: Path) -> tuple[str, str, str | 
             key, url = _kimi_cli_key(home)
             if key:
                 return key, "Kimi CLI", url
+        if key := _omp_key(provider, home):
+            return key, "omp", None
     except (OSError, ValueError, TypeError, sqlite3.Error):
         raise ProviderError("Cannot read existing coding-plan credentials. Configure a key in providers.toml") from None
     return "", "-", None
