@@ -57,7 +57,7 @@ def test_shared_pool_limits_collapse_to_single_monthly_window():
     row = rows[0]
     assert row.provider == "google-ai-ultra"
     assert row.account == "user@example.com"
-    assert row.plan == "AI Ultra"
+    assert row.plan == "Ultra"
     assert row.status == "ok"
     assert row.login_ref == "10270001"
     assert row.fetched_at == pytest.approx(1796920586.609)
@@ -144,7 +144,7 @@ def test_disabled_credentials_emit_blocked_monthly_window():
     }
     (row,) = google_ultra.parse_google_ultra_usage(payload)
     assert row.account == "paused@example.com"
-    assert row.plan == "AI Ultra"
+    assert row.plan == "Ultra"
     assert row.status == "ok"
     assert row.error == "allowance exhausted"
     assert len(row.windows) == 1
@@ -183,14 +183,20 @@ def test_accounts_without_usage_valid_and_expired_refresh():
             },
         ],
     }
-    pending, expired, no_expiry = google_ultra.parse_google_ultra_usage(payload, now=now)
-    assert pending.status == "ok" and pending.windows == ()
-    assert pending.error == "usage meter pending · relogin 12-18 12:30 KST"
+    pending, expired, no_expiry = google_ultra.parse_google_ultra_usage(
+        payload, now=now, local_usage="omp 42 req · 1.2M tok"
+    )
+    assert pending.status == "ok" and pending.error is None
+    assert pending.note == "relogin 12-18 12:30 KST"
+    assert [(w.name, w.remaining_pct, w.note) for w in pending.windows] == [
+        ("Monthly", None, "no Google meter yet (omp 42 req · 1.2M tok)")
+    ]
     assert expired.status == "error" and expired.windows == ()
     assert expired.error == "re-login needed (omp /login google-ai-ultra)"
-    assert no_expiry.status == "ok" and no_expiry.windows == ()
-    assert no_expiry.error == "usage meter pending"
-
+    assert no_expiry.status == "ok" and no_expiry.error is None and no_expiry.note is None
+    assert [(w.name, w.remaining_pct, w.note) for w in no_expiry.windows] == [
+        ("Monthly", None, "no Google meter yet (omp 42 req · 1.2M tok)")
+    ]
 
 def test_missing_agent_dir_or_binary_is_unconfigured_without_spawning(monkeypatch, tmp_path):
     spawned = []
@@ -278,7 +284,7 @@ def test_quota_collection_runs_omp_once_for_multi_account_and_applies_plan_overr
     assert len(calls) == 1
     assert [(r.account, r.plan, r.windows[0].remaining_pct) for r in rows] == [
         ("a@example.com", "Ultra Custom", 90.0),
-        ("b@example.com", "AI Ultra", 50.0),
+        ("b@example.com", "Ultra", 50.0),
     ]
     assert quota.PROVIDER_TTL["google-ai-ultra"] == 120
 
@@ -398,8 +404,9 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
         common.ProviderAccountQuota(
             "google-ai-ultra",
             "user@example.com",
-            plan="AI Ultra",
-            windows=(common.QuotaWindow("Monthly", 87.5, "2099-01-01T00:00:00+00:00"),),
+            plan="Ultra",
+            note="relogin 12-18 01:15 KST",
+            windows=(common.QuotaWindow("Monthly", None, None, note="no Google meter yet"),),
             fetched_at=1796920586.0,
         ),
         common.ProviderAccountQuota(
@@ -411,14 +418,22 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
     ]
     monkeypatch.setattr(quota, "collect_quota", lambda providers, refresh=False: [r for r in rows if r.provider in providers])
     (u_acc,) = external.fetch(ultra, force=True)
-    assert (u_acc.account, u_acc.plan, u_acc.product, u_acc.switchable) == (
+    assert (u_acc.account, u_acc.plan, u_acc.product, u_acc.note, u_acc.error, u_acc.switchable) == (
         "user@example.com",
-        "AI Ultra",
-        "Gemini",
+        "Ultra",
+        "Ultra",
+        "relogin 12-18 01:15 KST",
+        "",
         False,
     )
-    assert [(w.name, w.used_pct) for w in u_acc.windows] == [("Monthly", 12.5)]
+    assert [(w.name, w.used_pct, w.note) for w in u_acc.windows] == [("Monthly", None, "no Google meter yet")]
 
+    from claude_swap.tui import widgets
+    rendered = widgets.external_card_text(u_acc, 100, prefix=ultra.label).plain
+    assert "⚠" not in rendered
+    assert "Ultra Monthly" in rendered
+    assert "no Google meter yet" in rendered
+    assert "relogin 12-18 01:15 KST" in rendered
     (k_acc,) = external.fetch(plans, force=True)
     assert k_acc.account == "kimi-coding"
     assert [(w.name, w.used_pct) for w in k_acc.windows] == [("Kimi 7d", 10.0)]

@@ -28,11 +28,11 @@ from .common import (
 )
 
 PROVIDER = "google-ai-ultra"
-PLAN_NAME = "AI Ultra"
+PLAN_NAME = "Ultra"
 SIGN_IN_HINT = "Sign in with omp (/login google-ai-ultra)"
 USAGE_TIMEOUT_S = 20
 ACCOUNTS_TIMEOUT_S = 10
-
+STATS_TIMEOUT_S = 5
 _OMP_EXTRA_ENV = frozenset({"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME", "APPDATA", "LOCALAPPDATA"})
 
 
@@ -176,13 +176,71 @@ def _mark_seen(
         seen_labels.add(label)
 
 
-def parse_google_ultra_usage(payload: dict, *, now: datetime | None = None) -> list[ProviderAccountQuota]:
+def _format_tokens(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.0f}K"
+    return str(count)
+
+
+def _local_omp_usage_summary(binary: str, agent_dir: Path) -> str | None:
+    """Best-effort local omp request/token summary while Google's quota meter returns empty."""
+    try:
+        proc = subprocess.run(
+            [binary, "stats", "--summary", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=STATS_TIMEOUT_S,
+            env=omp_environment(agent_dir),
+            **process_options(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    start = proc.stdout.find("{")
+    if start < 0:
+        return None
+    try:
+        data = json.loads(proc.stdout[start:])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    reqs = 0
+    tokens = 0
+    for row in objects(data.get("byModel")):
+        if row.get("provider") != PROVIDER:
+            continue
+        r = row.get("totalRequests")
+        inp = row.get("totalInputTokens")
+        out = row.get("totalOutputTokens")
+        if isinstance(r, (int, float)) and not isinstance(r, bool):
+            reqs += int(r)
+        if isinstance(inp, (int, float)) and not isinstance(inp, bool):
+            tokens += int(inp)
+        if isinstance(out, (int, float)) and not isinstance(out, bool):
+            tokens += int(out)
+    if reqs <= 0:
+        return None
+    return f"omp {reqs} req · {_format_tokens(tokens)} tok"
+
+
+def parse_google_ultra_usage(
+    payload: dict,
+    *,
+    now: datetime | None = None,
+    local_usage: str | None = None,
+) -> list[ProviderAccountQuota]:
     now_dt = datetime.now(KST) if now is None else now.astimezone(KST)
     default_fetched_at = _epoch_seconds(payload.get("generatedAt")) or time.time()
     rows: list[ProviderAccountQuota] = []
     seen_ids: set[str] = set()
     seen_labels: set[str] = set()
-
     for report in objects(payload.get("reports")):
         if report.get("provider") != PROVIDER:
             continue
@@ -235,27 +293,34 @@ def parse_google_ultra_usage(payload: dict, *, now: datetime | None = None) -> l
             continue
         _mark_seen(label, email, account_id, seen_ids, seen_labels)
         refresh_ts = timestamp(item.get("refreshExpires"))
-        status = "ok"
-        if refresh_ts:
-            if datetime.fromisoformat(refresh_ts).timestamp() <= now_dt.timestamp():
-                status = "error"
-                note = "re-login needed (omp /login google-ai-ultra)"
-            else:
-                note = f"usage meter pending · relogin {reset_clock(refresh_ts, now_dt)} KST"
-        else:
-            note = "usage meter pending"
-        rows.append(
-            ProviderAccountQuota(
-                PROVIDER,
-                label,
-                plan=PLAN_NAME,
-                windows=(),
-                status=status,
-                error=note,
-                fetched_at=default_fetched_at,
-                login_ref=account_id,
+        if refresh_ts and datetime.fromisoformat(refresh_ts).timestamp() <= now_dt.timestamp():
+            rows.append(
+                ProviderAccountQuota(
+                    PROVIDER,
+                    label,
+                    plan=PLAN_NAME,
+                    windows=(),
+                    status="error",
+                    error="re-login needed (omp /login google-ai-ultra)",
+                    fetched_at=default_fetched_at,
+                    login_ref=account_id,
+                )
             )
-        )
+        else:
+            relogin_note = f"relogin {reset_clock(refresh_ts, now_dt)} KST" if refresh_ts else None
+            meter_note = f"no Google meter yet ({local_usage})" if local_usage else "no Google meter yet"
+            rows.append(
+                ProviderAccountQuota(
+                    PROVIDER,
+                    label,
+                    plan=PLAN_NAME,
+                    windows=(QuotaWindow("Monthly", None, None, note=meter_note),),
+                    status="ok",
+                    note=relogin_note,
+                    fetched_at=default_fetched_at,
+                    login_ref=account_id,
+                )
+            )
 
     if not rows:
         return [ProviderAccountQuota(PROVIDER, "-", status="unconfigured", error=SIGN_IN_HINT)]
@@ -295,7 +360,11 @@ def collect_google_ultra(user_home: Path | None = None) -> list[ProviderAccountQ
         return [ProviderAccountQuota(PROVIDER, "-", status="error", error="omp usage returned invalid JSON")]
     if not isinstance(payload, dict):
         return [ProviderAccountQuota(PROVIDER, "-", status="error", error="omp usage returned invalid JSON")]
-    return parse_google_ultra_usage(payload)
+    reports = [r for r in objects(payload.get("reports")) if r.get("provider") == PROVIDER]
+    disabled = [d for d in objects(payload.get("disabledCredentials")) if d.get("provider") == PROVIDER]
+    without = [a for a in objects(payload.get("accountsWithoutUsage")) if a.get("provider") == PROVIDER]
+    local_usage = _local_omp_usage_summary(binary, agent_dir) if not reports and not disabled and len(without) == 1 else None
+    return parse_google_ultra_usage(payload, local_usage=local_usage)
 
 
 def google_ultra_jobs(root: Path, *, user_home: Path | None = None) -> list[Callable[[], ProviderAccountQuota]]:

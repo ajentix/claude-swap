@@ -36,7 +36,7 @@ class QuotaWindow:
     remaining_pct: float | None = None
     resets_at: str | None = None
     disabled: bool = False
-
+    note: str | None = None
 
 @dataclass(frozen=True)
 class ResetCredits:
@@ -63,8 +63,8 @@ class ProviderAccountQuota:
     fetched_at: float | None = None
     retry_at: float | None = None
     http_status: int | None = None
+    note: str | None = None
     login_ref: str | None = field(default=None, repr=False)
-
 
 def home() -> Path:
     return Path.home() / ".cswap"
@@ -159,7 +159,7 @@ def quota_cells(item: QuotaWindow, now: datetime) -> tuple[str, str]:
     if item.disabled:
         remaining = "disabled"
     elif item.remaining_pct is None:
-        remaining = "unavailable"
+        remaining = item.note or "unavailable"
     else:
         blocks = round(item.remaining_pct / 10)
         remaining = f"{'█' * blocks}{'░' * (10 - blocks)} {item.remaining_pct:5.1f}%"
@@ -182,6 +182,8 @@ def reset_credit_cells(credits: ResetCredits, now: datetime) -> tuple[str, str, 
 
 def quota_status(row: ProviderAccountQuota, now: datetime) -> str:
     notes = [f"{row.status}: {row.error}" if row.error else row.status]
+    if row.note:
+        notes.append(row.note)
     if row.fetched_at is not None:
         notes.append(f"Read {reset_clock(timestamp(row.fetched_at), now)}")
     if row.retry_at is not None and row.retry_at > now.timestamp():

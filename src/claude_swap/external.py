@@ -71,7 +71,7 @@ class Source:
 
 BUILTIN = (
     Source("agy", title="Antigravity", every=300, timeout=240, providers=("agy",)),
-    Source("google-ai-ultra", title="Google AI Ultra", label="Gemini", every=120, providers=("google-ai-ultra",)),
+    Source("google-ai-ultra", title="Google AI Ultra (omp)", label="Ultra", every=120, providers=("google-ai-ultra",)),
     Source("codex", title="Codex", label="Codex", providers=("codex",)),
     Source("plans", title="Coding plans", providers=("kimi-coding", "zai-glm", "opencode-go")),
 )
@@ -517,7 +517,7 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
                 else f"{row.provider} {account}"
             )
         product = PRODUCT.get(row.provider, "")
-        note = ""
+        note = row.note or ""
         credits = row.reset_credits
         error = row.error or ""
         if row.retry_at and row.retry_at > time.time():
@@ -555,7 +555,7 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
                 "name": " ".join(x for x in (product, w.name.replace("Claude and GPT", "Claude")) if x),
                 "used_pct": None if w.disabled or w.remaining_pct is None else round(100 - w.remaining_pct, 1),
                 "resets_at": w.resets_at,
-                "note": "blocked" if w.disabled else "",
+                "note": "blocked" if w.disabled else (w.note or ""),
             } for w in sorted(row.windows, key=_window_order)],
         })
     return rows
