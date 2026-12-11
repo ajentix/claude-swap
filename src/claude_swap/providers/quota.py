@@ -24,6 +24,7 @@ from .common import (
     read_json,
     write_json,
 )
+from .google_ultra import CACHE_VERSION as GOOGLE_ULTRA_VERSION
 from .google_ultra import PROVIDER as GOOGLE_ULTRA_PROVIDER, google_ultra_jobs
 
 PROVIDERS = ("claude", "agy", GOOGLE_ULTRA_PROVIDER, "codex", *CODING_ENDPOINTS)
@@ -133,6 +134,8 @@ def _fresh(
 ) -> bool:
     if rows is None or not 0 <= started - _deadline(entry, "fetched_at") < _ttl_for(name, max_age):
         return False
+    if name == GOOGLE_ULTRA_PROVIDER:
+        return entry.get("version") == GOOGLE_ULTRA_VERSION
     if name == "codex":
         return (
             _matches_roster(rows, codex_accounts)
@@ -353,6 +356,7 @@ def collect_quota(
         changes = {
             name: {
                 "started_at": started,
+                **({"version": GOOGLE_ULTRA_VERSION} if name == GOOGLE_ULTRA_PROVIDER else {}),
                 "fetched_at": time.time(),
                 "retry_at": max((row.retry_at or 0 for row in rows[name]), default=0),
                 "probe_only": (

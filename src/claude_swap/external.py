@@ -229,6 +229,11 @@ def _entry(data: dict, name: str) -> dict:
 
 def _source_entry(data: dict, source: Source) -> dict:
     entry = _entry(data, source.name)
+    if source.providers == ("google-ai-ultra",):
+        from .providers.google_ultra import CACHE_VERSION
+
+        if entry.get("version") != CACHE_VERSION:
+            return {"version": CACHE_VERSION}
     return entry if entry.get("source_key") == _source_key(source) else {}
 
 

@@ -30,6 +30,7 @@ from .common import (
 )
 
 PROVIDER = "google-ai-ultra"
+CACHE_VERSION = 2
 PLAN_NAME = "Ultra"
 SIGN_IN_HINT = "Sign in with omp (/login google-ai-ultra)"
 USAGE_TIMEOUT_S = 20

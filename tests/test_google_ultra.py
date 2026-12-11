@@ -478,3 +478,29 @@ def test_monthly_429_and_independent_account_cooldown(tmp_path):
     path.write_text(json.dumps(event) + "\n" + json.dumps(success))
     os.utime(path, (now.timestamp(), now.timestamp()))
     assert google_ultra._monthly_denial(agent, now) is None
+
+def test_watch_refreshes_both_legacy_google_caches_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(external, "get_backup_root", lambda: tmp_path)
+    monkeypatch.setattr(quota, "home", lambda: tmp_path)
+    source = next(s for s in external.BUILTIN if s.name == google_ultra.PROVIDER)
+    now = quota.time.time()
+    old = {"provider": source.name, "account": "user@example.com", "status": "ok",
+           "windows": [{"name": "Monthly", "remaining_pct": None, "resets_at": None,
+                        "note": "no Google meter yet"}]}
+    quota.write_json(tmp_path / "quota_cache.json", {source.name: {"fetched_at": now, "rows": [old]}})
+    external._write_store({}, source.name, {"at": now, "rows": [old]})
+    calls = []
+
+    def jobs(root):
+        calls.append(root)
+        return [lambda: common.ProviderAccountQuota(
+            source.name, old["account"], status="blocked", error="OMP cooldown",
+            windows=(common.QuotaWindow("Monthly", None, None, note="OMP third-party limit hit (429)"),),
+        )]
+
+    monkeypatch.setattr(quota, "google_ultra_jobs", jobs)
+    assert not external.stored(source)
+    for _ in range(2):
+        assert "429" in external.fetch(source)[0].windows[0].note
+        assert quota.collect_quota((source.name,))[0].status == "blocked"
+    assert calls == [tmp_path]
