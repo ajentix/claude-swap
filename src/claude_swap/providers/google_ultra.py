@@ -6,11 +6,13 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .common import (
@@ -230,11 +232,62 @@ def _local_omp_usage_summary(binary: str, agent_dir: Path) -> str | None:
     return f"omp {reqs} req · {_format_tokens(tokens)} tok"
 
 
+def _monthly_denial(agent_dir: Path, now: datetime) -> datetime | None:
+    """OMP reports the monthly 429 per turn, without identifying the login."""
+    latest = now - timedelta(days=1)
+    denied = False
+    logs = agent_dir.parent / "logs"
+    for day in (latest.date(), now.date()):
+        for path in logs.glob(f"omp.{day}.*.log"):
+            try:
+                if path.stat().st_mtime < latest.timestamp():
+                    continue
+                with path.open("rb") as stream:
+                    for line in stream:
+                        if b"google-ai-ultra" not in line:
+                            continue
+                        try:
+                            event = object_dict(json.loads(line))
+                            when = datetime.fromisoformat(str(event.get("timestamp")))
+                        except (ValueError, RecursionError):
+                            continue
+                        if event.get("provider") != PROVIDER or not when.tzinfo or not latest < when <= now:
+                            continue
+                        if (event.get("message") == "agent turn ended with provider error"
+                                and event.get("errorStatus") == 429
+                                and "monthly Google AI Ultra allowance in third-party apps" in str(event.get("errorMessage"))):
+                            latest, denied = when, True
+                        elif (event.get("message") == "agent_end maintenance routing"
+                              and event.get("stopReason") in ("stop", "toolUse")):
+                            latest, denied = when, False
+            except OSError:
+                continue
+    return latest.astimezone(KST) if denied else None
+
+
+def _blocked_logins(agent_dir: Path, now: datetime) -> set[str]:
+    """Read only identities with an active, provider-wide OMP cooldown."""
+    try:
+        uri = (agent_dir / "agent.db").absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+            return {key for (key,) in db.execute(
+                """SELECT a.identity_key FROM auth_credential_blocks b
+                   JOIN auth_credentials a ON a.id = b.credential_id
+                   WHERE a.provider = ? AND b.provider_key = ? AND b.block_scope = ''
+                   AND b.blocked_until_ms > ?""",
+                (PROVIDER, PROVIDER + ":oauth", now.timestamp() * 1000),
+            )}
+    except (OSError, sqlite3.Error):
+        return set()
+
+
 def parse_google_ultra_usage(
     payload: dict,
     *,
     now: datetime | None = None,
     local_usage: str | None = None,
+    denial: datetime | None = None,
+    blocked: set[str] | None = None,
 ) -> list[ProviderAccountQuota]:
     now_dt = datetime.now(KST) if now is None else now.astimezone(KST)
     default_fetched_at = _epoch_seconds(payload.get("generatedAt")) or time.time()
@@ -309,13 +362,17 @@ def parse_google_ultra_usage(
         else:
             relogin_note = f"relogin {reset_clock(refresh_ts, now_dt)} KST" if refresh_ts else None
             meter_note = f"no Google meter yet ({local_usage})" if local_usage else "no Google meter yet"
+            paused = bool(blocked and (f"account:{account_id}" in blocked or f"email:{email}" in blocked))
+            if denial and (_epoch_seconds(item.get("authorizedAt")) or 0) <= denial.timestamp():
+                meter_note = f"OMP third-party limit hit (429) {denial:%m-%d %H:%M} KST"
             rows.append(
                 ProviderAccountQuota(
                     PROVIDER,
                     label,
                     plan=PLAN_NAME,
                     windows=(QuotaWindow("Monthly", None, None, note=meter_note),),
-                    status="ok",
+                    status="blocked" if paused else "unknown",
+                    error="OMP cooldown" if paused else None,
                     note=relogin_note,
                     fetched_at=default_fetched_at,
                     login_ref=account_id,
@@ -364,7 +421,12 @@ def collect_google_ultra(user_home: Path | None = None) -> list[ProviderAccountQ
     disabled = [d for d in objects(payload.get("disabledCredentials")) if d.get("provider") == PROVIDER]
     without = [a for a in objects(payload.get("accountsWithoutUsage")) if a.get("provider") == PROVIDER]
     local_usage = _local_omp_usage_summary(binary, agent_dir) if not reports and not disabled and len(without) == 1 else None
-    return parse_google_ultra_usage(payload, local_usage=local_usage)
+    now = datetime.now(KST)
+    return parse_google_ultra_usage(
+        payload, now=now, local_usage=local_usage,
+        denial=_monthly_denial(agent_dir, now) if without else None,
+        blocked=_blocked_logins(agent_dir, now) if without else None,
+    )
 
 
 def google_ultra_jobs(root: Path, *, user_home: Path | None = None) -> list[Callable[[], ProviderAccountQuota]]:

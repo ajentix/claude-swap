@@ -149,3 +149,5 @@ cswap quota --refresh --provider kimi-coding --provider zai-glm --provider openc
 ```
 
 The install uses the existing Claude account store for that Windows user. Antigravity and Codex read that user's active native logins. A subscription is discoverable when its key is available in an environment variable, in `providers.toml`, or in a supported local credential store.
+
+When OMP returns no Google meter, the account status is `unknown` or `blocked` during an active OMP login cooldown. The Monthly line shows the most recent explicit third-party allowance denial from local OMP logs within 24 hours, cleared by a later successful Google Ultra turn. This is a provider warning repeated on unmetered logins, not an individual balance. Neither cooldown expiry nor OAuth expiry indicates the monthly reset.

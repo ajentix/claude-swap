@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import subprocess
 from datetime import datetime
 
@@ -186,14 +188,14 @@ def test_accounts_without_usage_valid_and_expired_refresh():
     pending, expired, no_expiry = google_ultra.parse_google_ultra_usage(
         payload, now=now, local_usage="omp 42 req · 1.2M tok"
     )
-    assert pending.status == "ok" and pending.error is None
+    assert pending.status == "unknown" and pending.error is None
     assert pending.note == "relogin 12-18 12:30 KST"
     assert [(w.name, w.remaining_pct, w.note) for w in pending.windows] == [
         ("Monthly", None, "no Google meter yet (omp 42 req · 1.2M tok)")
     ]
     assert expired.status == "error" and expired.windows == ()
     assert expired.error == "re-login needed (omp /login google-ai-ultra)"
-    assert no_expiry.status == "ok" and no_expiry.error is None and no_expiry.note is None
+    assert no_expiry.status == "unknown" and no_expiry.error is None and no_expiry.note is None
     assert [(w.name, w.remaining_pct, w.note) for w in no_expiry.windows] == [
         ("Monthly", None, "no Google meter yet (omp 42 req · 1.2M tok)")
     ]
@@ -437,3 +439,42 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
     (k_acc,) = external.fetch(plans, force=True)
     assert k_acc.account == "kimi-coding"
     assert [(w.name, w.used_pct) for w in k_acc.windows] == [("Kimi 7d", 10.0)]
+
+
+def test_monthly_429_and_independent_account_cooldown(tmp_path):
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    db = sqlite3.connect(agent / "agent.db")
+    db.executescript('''
+        CREATE TABLE auth_credentials(id, provider, identity_key);
+        CREATE TABLE auth_credential_blocks(credential_id, provider_key, block_scope, blocked_until_ms);
+        INSERT INTO auth_credentials VALUES(1, 'google-ai-ultra', 'account:123');
+        INSERT INTO auth_credential_blocks VALUES(1, 'google-ai-ultra:oauth', '', 1900000000000);
+    ''')
+    db.close()
+    now = datetime.fromisoformat("2026-12-12T08:03:00+09:00")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "omp.2026-12-12.42.log"
+    event = dict(timestamp="2026-12-12T08:02:50+09:00", provider=google_ultra.PROVIDER,
+                 message="agent turn ended with provider error", errorStatus=429, errorMessage="rate limited")
+    path.write_text(json.dumps(event))
+    os.utime(path, (now.timestamp(), now.timestamp()))
+    assert google_ultra._monthly_denial(agent, now) is None
+    event["errorMessage"] = "You've reached your monthly Google AI Ultra allowance in third-party apps."
+    path.write_text(json.dumps(event))
+    os.utime(path, (now.timestamp(), now.timestamp()))
+    denial = google_ultra._monthly_denial(agent, now)
+    assert denial and denial.minute == 2
+    payload = {"accountsWithoutUsage": [
+        {"provider": google_ultra.PROVIDER, "accountId": key} for key in ("123", "456")
+    ]}
+    a, b = google_ultra.parse_google_ultra_usage(
+        payload, now=now, denial=denial, blocked=google_ultra._blocked_logins(agent, now),
+    )
+    assert a.status == "blocked" and b.status == "unknown"
+    assert "third-party" in a.windows[0].note and b.windows[0].remaining_pct is None
+    success = dict(event, timestamp=now.isoformat(), message="agent_end maintenance routing", stopReason="stop")
+    path.write_text(json.dumps(event) + "\n" + json.dumps(success))
+    os.utime(path, (now.timestamp(), now.timestamp()))
+    assert google_ultra._monthly_denial(agent, now) is None
